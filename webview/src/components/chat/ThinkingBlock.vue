@@ -53,7 +53,7 @@ watch(
     if (isActive) startTimer()
     else stopTimer()
   },
-  { immediate: true },
+  { immediate: true }
 )
 
 function toggleExpanded() {
@@ -83,7 +83,7 @@ watch(
     tokenCount.value += estimateTokenCount(content.slice(countedLength))
     countedLength = content.length
   },
-  { immediate: true },
+  { immediate: true }
 )
 
 function estimateTokenCount(value: string) {
@@ -143,7 +143,6 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 .thinking-block {
-  margin-bottom: 4px;
   min-width: 0;
   color: var(--chat-color-text-secondary);
   font-size: 12px;
@@ -152,10 +151,8 @@ onBeforeUnmount(() => {
 .thinking-block__toggle {
   display: flex;
   width: 100%;
-  min-height: 32px;
   align-items: center;
   gap: 8px;
-  padding: 6px 0;
   border: 0;
   background: transparent;
   color: inherit;
@@ -220,7 +217,10 @@ onBeforeUnmount(() => {
     color: var(--chat-color-text-tertiary);
     font-size: 12px;
     line-height: 1;
-    transition: border-color 150ms ease, background 150ms ease, color 150ms ease;
+    transition:
+      border-color 150ms ease,
+      background 150ms ease,
+      color 150ms ease;
 
     &:hover {
       border-color: color-mix(in srgb, var(--chat-color-border) 70%, transparent);

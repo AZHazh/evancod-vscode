@@ -65,8 +65,6 @@ const state = computed(() => {
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 32px;
-  padding: 6px 0;
   border: 0;
   background: transparent;
   color: inherit;
