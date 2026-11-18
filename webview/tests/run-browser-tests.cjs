@@ -21,12 +21,13 @@ async function main() {
   const server = http.createServer(async (request, response) => {
     try {
       const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
-      if (pathname === '/panel.html') {
+      if (pathname === '/panel.html' || pathname === '/chat.html') {
         // 模拟宿主：文档位置与扩展资源目录不同，脚本使用绝对资源 URI。
-        const html = await fs.readFile(path.join(output, 'tests/diagram-preview.html'), 'utf8')
+        const page = pathname === '/chat.html' ? 'chat-scroll.html' : 'diagram-preview.html'
+        const html = await fs.readFile(path.join(output, 'tests', page), 'utf8')
         response.setHeader('Content-Type', 'text/html')
         response.end(html.replace(/(src|href)="([^"]+)"/g, (_match, attribute, value) =>
-          `${attribute}="${new URL(value, 'http://localhost/extension/webview/dist/tests/diagram-preview.html').pathname}"`))
+          `${attribute}="${new URL(value, `http://localhost/extension/webview/dist/tests/${page}`).pathname}"`))
         return
       }
       if (!pathname.startsWith('/extension/webview/dist/')) throw new Error('unknown resource')
@@ -45,7 +46,10 @@ async function main() {
   try {
     await build({
       root: path.resolve(__dirname, '..'),
-      build: { outDir: output, emptyOutDir: true, rollupOptions: { input: path.join(__dirname, 'diagram-preview.html') } },
+      build: { outDir: output, emptyOutDir: true, rollupOptions: {
+        input: [path.join(__dirname, 'diagram-preview.html'), path.join(__dirname, 'chat-scroll.html')],
+        output: { entryFileNames: '[name].js' },
+      } },
       logLevel: 'error',
     })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -164,6 +168,94 @@ async function main() {
       await evaluate('document.querySelector(".markdown-content").innerHTML.slice(0, 300)'))
     assert.deepEqual(browserErrors, [])
     console.log('PASS：流式生成不展示源码、深浅主题蓝色文字、SVG 渲染、复制代码、蓝字 PNG 导出、放大预览、更新保留、多图隔离、错误提示与安全渲染')
+    await call('Page.navigate', { url: `${origin}/chat.html` })
+    await until(() => evaluate('Boolean(window.scrollHarness && document.querySelector(".chat-scroller"))'), '对话列表挂载')
+    const gap = () => evaluate(`(() => {
+      const el = document.querySelector('.chat-scroller')
+      return el.scrollHeight - el.scrollTop - el.clientHeight
+    })()`)
+    const append = text => evaluate(`window.scrollHarness.append(${JSON.stringify(text)})`)
+    await until(async () => await gap() <= 2, '初始会话滚到底部')
+    assert.ok(await evaluate('document.querySelector(".chat-scroller").scrollHeight > 5000'))
+    await evaluate(`window.initialRows = [...document.querySelectorAll('[data-message-id]')];
+      window.removedRows = 0;
+      window.rowObserver = new MutationObserver(records => {
+        for (const record of records) for (const node of record.removedNodes)
+          if (node instanceof HTMLElement && node.hasAttribute('data-message-id')) window.removedRows++
+      });
+      window.rowObserver.observe(document.querySelector('.chat-scroller__content'), { childList: true })`)
+    for (let index = 0; index < 8; index++) {
+      await append(`\n\n短段落 ${index}。`)
+      await until(() => evaluate(`document.querySelector('.chat-scroller__content').textContent.includes('短段落 ${index}。')`), '短增量 Markdown 渲染')
+      await until(async () => await gap() <= 2, '短增量保持底部跟随')
+    }
+    assert.equal(await evaluate('window.removedRows'), 0)
+    assert.equal(await evaluate('window.initialRows.every(row => row.isConnected)'), true)
+    // 增量和用户上滚发生在同一轮任务中，已排队的自动跟随必须失效。
+    const heldTop = await evaluate(`(async () => {
+      window.scrollHarness.append(${JSON.stringify('\n\n排队中的输出。')})
+      await window.scrollHarness.nextTick()
+      const el = document.querySelector('.chat-scroller')
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -240, bubbles: true }))
+      el.scrollTop -= 240
+      return el.scrollTop
+    })()`)
+    for (let index = 0; index < 8; index++) {
+      await append(`\n\n查看历史时继续输出 ${index}。`)
+      await until(() => evaluate(`document.querySelector('.chat-scroller__content').textContent.includes('查看历史时继续输出 ${index}。')`), '上滚后的后台增量')
+      assert.ok(Math.abs(await evaluate('document.querySelector(".chat-scroller").scrollTop') - heldTop) <= 2)
+    }
+    assert.equal(await evaluate('Boolean(document.querySelector(".back-to-latest"))'), true)
+    assert.equal(await evaluate('window.removedRows'), 0)
+    assert.equal(await evaluate('window.initialRows.every(row => row.isConnected)'), true)
+    const screenshots = path.resolve(__dirname, '../../.tmp/chat-scroll-screenshots')
+    await fs.mkdir(screenshots, { recursive: true })
+    const historyScreenshot = await call('Page.captureScreenshot', { format: 'png' })
+    await fs.writeFile(path.join(screenshots, 'viewing-history.png'), Buffer.from(historyScreenshot.data, 'base64'))
+    await evaluate('document.querySelector(".back-to-latest").click()')
+    await until(async () => await gap() <= 2, '回到最新')
+    // 即使只上滚 8px，也不能因为仍接近底部而擅自恢复自动跟随。
+    const smallScrollTop = await evaluate(`(() => {
+      const el = document.querySelector('.chat-scroller')
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -8, bubbles: true }))
+      el.scrollTop -= 8
+      return el.scrollTop
+    })()`)
+    await append('\n\n小幅上滚后的输出。')
+    await until(() => evaluate(`document.querySelector('.chat-scroller__content').textContent.includes('小幅上滚后的输出。')`), '小幅上滚后的增量')
+    assert.ok(Math.abs(await evaluate('document.querySelector(".chat-scroller").scrollTop') - smallScrollTop) <= 2)
+    for (const [description, event] of [
+      ['键盘上滚', "new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true })"],
+      ['滚动条拖动', "new PointerEvent('pointerdown', { bubbles: true })"],
+    ]) {
+      await evaluate('document.querySelector(".back-to-latest").click()')
+      const top = await evaluate(`(() => {
+        const el = document.querySelector('.chat-scroller')
+        el.dispatchEvent(${event})
+        el.scrollTop -= 120
+        return el.scrollTop
+      })()`)
+      await append(`\n\n${description}后的输出。`)
+      await until(() => evaluate(`document.querySelector('.chat-scroller__content').textContent.includes('${description}后的输出。')`), description)
+      assert.ok(Math.abs(await evaluate('document.querySelector(".chat-scroller").scrollTop') - top) <= 2)
+    }
+    await evaluate('document.querySelector(".back-to-latest").click()')
+    await evaluate('window.scrollHarness.addTool()')
+    await until(() => evaluate('Boolean(document.querySelector(".tool-activity__details"))'), '工具详情展开')
+    await evaluate('document.querySelector(".tool-call button").click()')
+    await until(async () => await gap() <= 2, '工具详情保持底部跟随')
+    await evaluate('window.scrollHarness.finishTool()')
+    await until(() => evaluate('document.querySelector(".tool-activity").textContent.includes("搜索结果")'), '工具结果到达')
+    await until(async () => await gap() <= 2, '工具结果保持底部跟随')
+    const latestScreenshot = await call('Page.captureScreenshot', { format: 'png' })
+    await fs.writeFile(path.join(screenshots, 'following-latest.png'), Buffer.from(latestScreenshot.data, 'base64'))
+    await evaluate('document.querySelector(".scroll-test-shell").style.height = "400px"')
+    await until(async () => await gap() <= 2, '视口改变保持底部跟随')
+    await evaluate('window.rowObserver.disconnect(); window.scrollHarness.load("another-session", 12)')
+    await until(() => evaluate(`Boolean(document.querySelector('[data-message-id="another-session:live"]'))`), '切换会话')
+    await until(async () => await gap() <= 2, '切换会话定位最新')
+    assert.deepEqual(browserErrors, [])
+    console.log('PASS：短增量自动跟随、历史节点不回收、上滚取消排队滚动、历史位置稳定、小幅上滚不抢位置、回到最新、工具详情与结果更新、视口改变和会话切换')
   } finally {
     socket?.close()
     if (browser && browser.exitCode === null) {

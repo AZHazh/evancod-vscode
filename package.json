@@ -2,7 +2,7 @@
   "name": "vscode-evancod",
   "displayName": "Evancod",
   "description": "AI-powered coding agent for VSCode",
-  "version": "1.1.7",
+  "version": "1.1.9",
   "publisher": "evancod",
   "icon": "resources/extension-icon.png",
   "engines": {
@@ -154,7 +154,7 @@
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src --ext ts",
-    "test:unit": "tsc -p tsconfig.tests.json && node --test .tmp/out-tests/regression-tests/agent-runtime.test.js .tmp/out-tests/regression-tests/memory.test.js .tmp/out-tests/regression-tests/repetition.test.js .tmp/out-tests/regression-tests/task-workflow.test.js .tmp/out-tests/regression-tests/compaction.test.js .tmp/out-tests/regression-tests/conversation-runtime.test.js .tmp/out-tests/regression-tests/file-preview.test.js .tmp/out-tests/regression-tests/steering.test.js",
+    "test:unit": "tsc -p tsconfig.tests.json && node --test .tmp/out-tests/regression-tests/agent-runtime.test.js .tmp/out-tests/regression-tests/memory.test.js .tmp/out-tests/regression-tests/repetition.test.js .tmp/out-tests/regression-tests/task-workflow.test.js .tmp/out-tests/regression-tests/compaction.test.js .tmp/out-tests/regression-tests/conversation-runtime.test.js .tmp/out-tests/regression-tests/file-preview.test.js .tmp/out-tests/regression-tests/steering.test.js .tmp/out-tests/core/tools/search/__tests__/GrepTool.test.js",
     "test": "node ./out/test/runTest.js",
     "install:webview": "cd webview && npm install",
     "build:webview": "npm run install:webview && cd webview && npm run build",
@@ -178,6 +178,7 @@
     "axios": "^1.14.0",
     "marked": "^17.0.0",
     "diff": "^8.0.0",
+    "ignore": "^5.3.2",
     "zod": "^4.3.0"
   }
 }

@@ -4,6 +4,9 @@
     "outDir": ".tmp/out-tests",
     "rootDir": "src"
   },
-  "include": ["src/regression-tests/**/*.test.ts"],
+  "include": [
+    "src/regression-tests/**/*.test.ts",
+    "src/core/tools/search/__tests__/**/*.test.ts"
+  ],
   "exclude": []
 }

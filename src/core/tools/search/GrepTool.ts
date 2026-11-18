@@ -26,7 +26,13 @@
 import { Tool, type ToolDefinition, type ToolResult } from '../base/Tool'
 import { IFileSystemAdapter } from '../../../adapters/FileSystemAdapter'
 import { mapLimit } from '../../../utils/concurrency'
+import ignore, { type Ignore } from 'ignore'
 import * as path from 'path'
+
+interface IgnoreScope {
+  directory: string
+  rules: Ignore
+}
 
 /**
  * GrepTool 参数
@@ -81,6 +87,9 @@ interface GrepMatch {
    */
   content: string
 
+  /** 匹配行是否被截断 */
+  truncated?: boolean
+
   /**
    * 上下文（可选）
    */
@@ -102,13 +111,19 @@ export class GrepTool extends Tool {
   /**
    * 工具描述
    */
-  readonly description = '在文件内容中搜索指定模式。支持正则表达式。可以搜索函数名、变量名、注释、错误信息等。返回匹配的行及其位置。'
+  readonly description =
+    '在文件内容中搜索指定模式。支持正则表达式，遵循项目及子目录的 .gitignore。' +
+    '可以搜索函数名、变量名、注释、错误信息等。返回匹配的行及其位置。'
 
   /**
    * 最大搜索结果数
    * 避免返回过多结果
    */
   private readonly MAX_RESULTS = 100
+
+  /** 单行预览和完整序列化结果的硬上限，包含 metadata 与 JSON 转义开销。 */
+  private readonly MAX_LINE_CHARS = 1000
+  private readonly MAX_OUTPUT_BYTES = 32 * 1024
 
   /**
    * 单层目录内并发读取/递归的最大并发数。
@@ -195,28 +210,19 @@ export class GrepTool extends Tool {
       }
 
       // 3. 执行搜索
-      const matches = await this.searchContent(searchPath, args)
+      const scopes = await this.loadAncestorIgnoreScopes(searchPath)
+      const matches = await this.searchContent(searchPath, args, scopes)
 
       // 4. 返回结果
       if (matches.length === 0) {
+        const displayPattern = this.previewLine(args.pattern)
         return this.createSuccessResult(
-          `未找到匹配 "${args.pattern}" 的内容`,
-          { pattern: args.pattern, count: 0, matches: [] }
+          `未找到匹配 "${displayPattern}" 的内容`,
+          { pattern: displayPattern, count: 0, matches: [] }
         )
       }
 
-      // 格式化结果
-      const message = this.formatMatches(matches, args.pattern)
-
-      return this.createSuccessResult(message, {
-        pattern: args.pattern,
-        count: matches.length,
-        matches: matches.map(m => ({
-          file: path.relative(this.cwd, m.file),
-          line: m.line,
-          content: m.content,
-        })),
-      })
+      return this.formatMatches(matches, args.pattern)
     } catch (error) {
       return this.createErrorResult(error)
     }
@@ -229,10 +235,14 @@ export class GrepTool extends Tool {
    * @param args - 搜索参数
    * @returns Promise<GrepMatch[]> 匹配结果
    */
-  private async searchContent(dir: string, args: GrepArgs): Promise<GrepMatch[]> {
+  private async searchContent(
+    dir: string, args: GrepArgs, inheritedScopes: IgnoreScope[]
+  ): Promise<GrepMatch[]> {
     const results: GrepMatch[] = []
 
     try {
+      if (this.shouldIgnore(dir, true, inheritedScopes)) return results
+      const scopes = await this.loadIgnoreScope(dir, inheritedScopes)
       // 一次拿到目录内所有条目及其类型，避免逐条 stat 探测
       const entries = await this.fs.readDirectoryWithTypes(dir)
 
@@ -240,10 +250,10 @@ export class GrepTool extends Tool {
       const files: string[] = []
       const dirs: string[] = []
       for (const entry of entries) {
-        if (this.shouldIgnore(entry.name)) {
+        const fullPath = path.join(dir, entry.name)
+        if (this.shouldIgnore(fullPath, entry.isDirectory, scopes)) {
           continue
         }
-        const fullPath = path.join(dir, entry.name)
         if (entry.isDirectory) {
           dirs.push(fullPath)
         } else if (entry.isFile) {
@@ -275,7 +285,7 @@ export class GrepTool extends Tool {
 
       // 并发递归子目录
       const subLists = await mapLimit(dirs, this.CONCURRENCY, subDir =>
-        this.searchContent(subDir, args)
+        this.searchContent(subDir, args, scopes)
       )
       for (const list of subLists) {
         results.push(...list)
@@ -313,11 +323,13 @@ export class GrepTool extends Tool {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
 
-      if (regex.test(line)) {
+      const matched = regex.exec(line)
+      if (matched) {
         const match: GrepMatch = {
           file: filePath,
           line: i + 1,  // 行号从 1 开始
-          content: line.trim(),
+          content: this.previewLine(line, matched.index),
+          truncated: line.trim().length > this.MAX_LINE_CHARS,
         }
 
         // 添加上下文
@@ -329,6 +341,7 @@ export class GrepTool extends Tool {
         }
 
         matches.push(match)
+        if (matches.length >= this.MAX_RESULTS) break
       }
     }
 
@@ -347,7 +360,24 @@ export class GrepTool extends Tool {
     const start = count < 0 ? Math.max(0, index + count) : index + 1
     const end = count < 0 ? index : Math.min(lines.length, index + count + 1)
 
-    return lines.slice(start, end).map(l => l.trim())
+    return lines.slice(start, end).map(line => this.previewLine(line))
+  }
+
+  /** 长行保留首次命中附近的片段，避免只截取行首而丢失实际匹配。 */
+  private previewLine(line: string, matchIndex = 0): string {
+    const trimmed = line.trim()
+    if (trimmed.length <= this.MAX_LINE_CHARS) return trimmed
+
+    const prefix = '… '
+    const suffix = ' … [长行已截断]'
+    const available = this.MAX_LINE_CHARS - prefix.length - suffix.length
+    const leadingWhitespace = line.length - line.trimStart().length
+    const matchOffset = Math.max(0, matchIndex - leadingWhitespace)
+    const start = Math.min(
+      Math.max(0, matchOffset - Math.floor(available / 2)),
+      trimmed.length - available
+    )
+    return `${start > 0 ? prefix : ''}${trimmed.slice(start, start + available)}${suffix}`
   }
 
   /**
@@ -355,24 +385,49 @@ export class GrepTool extends Tool {
    *
    * @param matches - 匹配结果
    * @param pattern - 搜索模式
-   * @returns string 格式化后的消息
+   * @returns ToolResult 限制总大小且不重复携带匹配正文的结果
    */
-  private formatMatches(matches: GrepMatch[], pattern: string): string {
-    const lines: string[] = [
-      `找到 ${matches.length} 处匹配 "${pattern}" 的内容：\n`,
-    ]
+  private formatMatches(matches: GrepMatch[], pattern: string): ToolResult {
+    const displayPattern = this.previewLine(pattern)
+    const selected: GrepMatch[] = []
+    const buildResult = (truncated: boolean): ToolResult => {
+      const lines = [`返回 ${selected.length} 处匹配 "${displayPattern}" 的内容：\n`]
+      for (const match of selected) {
+        lines.push(`${path.relative(this.cwd, match.file)}:${match.line}`, `  ${match.content}`)
+      }
+      if (truncated) {
+        lines.push(
+          '\n(结果已截断：最多 100 条匹配、每行 1000 字符、总计 32 KiB。' +
+          '请缩小 path 或 file_pattern，或使用 read_file 按行分段读取完整内容。)'
+        )
+      }
+      return this.createSuccessResult(lines.join('\n'), {
+        pattern: displayPattern,
+        count: selected.length,
+        truncated,
+        // 正文已在 content 中，metadata 只保留定位信息。
+        matches: selected.map(match => ({
+          file: path.relative(this.cwd, match.file),
+          line: match.line,
+        })),
+      })
+    }
 
     for (const match of matches) {
-      const relativePath = path.relative(this.cwd, match.file)
-      lines.push(`${relativePath}:${match.line}`)
-      lines.push(`  ${match.content}`)
+      selected.push(match)
+      // 为截断说明预留空间，并计入 ToolExecutor 添加的 outcome 字段。
+      const candidate = { ...buildResult(true), outcome: 'success' }
+      if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > this.MAX_OUTPUT_BYTES) {
+        selected.pop()
+        break
+      }
     }
 
-    if (matches.length >= this.MAX_RESULTS) {
-      lines.push(`\n(已达到最大结果数 ${this.MAX_RESULTS}，可能还有更多匹配)`)
-    }
-
-    return lines.join('\n')
+    return buildResult(
+      selected.length < matches.length ||
+      matches.length >= this.MAX_RESULTS ||
+      selected.some(match => match.truncated)
+    )
   }
 
   /**
@@ -394,26 +449,39 @@ export class GrepTool extends Tool {
     return regex.test(filename)
   }
 
-  /**
-   * 是否应该忽略此目录/文件
-   *
-   * @param name - 文件或目录名
-   * @returns boolean 是否忽略
-   */
-  private shouldIgnore(name: string): boolean {
-    const ignoreList = [
-      'node_modules',
-      '.git',
-      '.vscode',
-      'dist',
-      'out',
-      'build',
-      '.DS_Store',
-      'coverage',
-      '.next',
-      '.cache',
-    ]
+  /** 指定子目录搜索时，也继承工作区根目录到该目录之间的忽略规则。 */
+  private async loadAncestorIgnoreScopes(searchPath: string): Promise<IgnoreScope[]> {
+    let scopes: IgnoreScope[] = []
+    let directory = this.cwd
+    const ancestors = path.relative(this.cwd, searchPath).split(path.sep).filter(Boolean)
+    for (let index = 0; index < ancestors.length; index++) {
+      if (this.shouldIgnore(directory, true, scopes)) break
+      scopes = await this.loadIgnoreScope(directory, scopes)
+      directory = path.join(directory, ancestors[index])
+    }
+    return scopes
+  }
 
-    return ignoreList.includes(name)
+  private async loadIgnoreScope(directory: string, scopes: IgnoreScope[]): Promise<IgnoreScope[]> {
+    try {
+      const content = await this.fs.readFile(path.join(directory, '.gitignore'))
+      return [...scopes, { directory, rules: ignore().add(content) }]
+    } catch {
+      return scopes
+    }
+  }
+
+  private shouldIgnore(filePath: string, isDirectory: boolean, scopes: IgnoreScope[]): boolean {
+    // Git 内部数据不属于项目源码，其余路径由项目自己的 .gitignore 决定。
+    if (path.relative(this.cwd, filePath).split(path.sep).includes('.git')) return true
+    let ignored = false
+    for (const scope of scopes) {
+      const relative = path.relative(scope.directory, filePath).split(path.sep).join('/')
+      if (!relative) continue
+      const result = scope.rules.test(relative + (isDirectory ? '/' : ''))
+      if (result.ignored) ignored = true
+      else if (result.unignored) ignored = false
+    }
+    return ignored
   }
 }

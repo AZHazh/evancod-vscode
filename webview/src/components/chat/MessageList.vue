@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowReactive, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, shallowReactive, watch } from 'vue'
 import { ArrowDown } from 'lucide-vue-next'
-import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller'
 import type { UIMessage } from '@/types'
 import { useChatStore } from '@/stores/chat'
 import { formatElapsed } from '@/utils/formatElapsed'
@@ -15,11 +14,8 @@ import {
 } from '@/utils/conversationGrouping'
 
 const chatStore = useChatStore()
-// DynamicScroller 组件实例。它是泛型函数式组件，无法用 InstanceType 取类型，
-// 这里只声明我们实际用到的 $el 与 scrollToBottom
-const scrollerRef = ref<{ $el: HTMLElement; scrollToBottom: () => void }>()
-// 指向内部滚动元素，scrollTop/scrollHeight/clientHeight 从这里读取
 const listRef = ref<HTMLElement>()
+const contentRef = ref<HTMLElement>()
 // 会话隔离：每个会话独立的思考开始时间，避免并发会话共用计时器
 const thinkingStartedAtBySession = new Map<string, number>()
 const now = ref(Date.now())
@@ -68,8 +64,7 @@ const toolUseMap = computed(() => {
 })
 
 // 增强的消息列表，将 tool_result 数据注入到 tool_use 中。
-// 保持列表数组引用稳定：子工具流式更新或回答文本增长时，不要让 DynamicScroller
-// 把整个列表当成新数据重算，否则已展开项会短暂回收并出现错误的空白高度。
+// 复用消息与工具包装对象，流式更新只修改对应节点，保留展开状态与选区。
 const enhancedToolCache = new Map<string, UIMessage>()
 // 稳定数组也需要追踪同 ID 的对象替换，否则 streaming → final 会被后续投影缓存。
 let enhancedItems: UIMessage[] = shallowReactive([])
@@ -92,7 +87,7 @@ const enhancedMessages = computed(() => {
       if (toolName) return
     }
     // 为工具项复用一个 reactive 包装对象。这样结果流式更新时既能刷新内容，
-    // 又不会因为每次 map 都创建新对象而触发 DynamicScroller 重置。
+    // 又不会因为每次 map 都创建新对象而重建已有详情卡。
     if (msg.type === 'tool_use') {
       let cached = enhancedToolCache.get(msg.id)
       if (!cached || cached.type !== 'tool_use') {
@@ -220,20 +215,6 @@ const thinkingTokenCount = computed(() => {
   )
   return activeThinking?.type === 'thinking' ? estimateTokenCount(activeThinking.content) : 0
 })
-const latestAssistantTextLength = computed(() => {
-  const latest = enhancedMessages.value.at(-1)
-  return latest?.type === 'assistant_text' ? latest.content.length : 0
-})
-// 对流式文本长度进行分段，避免每个字符都触发滚动更新（每200字符触发一次）
-const throttledTextLength = computed(() => Math.floor(latestAssistantTextLength.value / 200))
-const scrollSignature = computed(() =>
-  [
-    conversationItems.value.length,
-    enhancedMessages.value.at(-1)?.id,
-    throttledTextLength.value,
-    chatStore.chatState,
-  ].join(':')
-)
 
 watch(
   () => chatStore.chatState,
@@ -248,57 +229,38 @@ watch(
   }
 )
 
-watch(scrollSignature, async () => {
-  // 用户主动向上滚动时，不要因为流式内容更新而自动滚动
-  if (!isPinnedToBottom.value) {
-    showBackToLatest.value = true
-    return
-  }
-  await scrollToLatest(false)
-})
-
-// 切换会话时重新 pin 到底部（虚拟滚动的高度缓存随 key-field 自动重置）
+// 切换会话时主动跟随最新内容；普通流式更新无权重新开启跟随。
 watch(
   () => chatStore.currentSession?.id,
-  async () => {
-    isPinnedToBottom.value = true
-    showBackToLatest.value = false
-    await scrollToLatest(false)
-  }
+  () => scrollToLatest(),
+  { flush: 'post' }
 )
 
-let scrollRaf = 0
+let followRaf = 0
+let lastScrollTop = 0
+let resizeObserver: ResizeObserver | undefined
 
 function handleScroll() {
-  // rAF 节流：滚动期间每帧最多同步一次状态，避免频繁读取布局属性触发强制重排
-  if (scrollRaf) return
-  scrollRaf = window.requestAnimationFrame(() => {
-    scrollRaf = 0
-    const element = listRef.value
-    if (!element) return
-    const distanceToBottom = element.scrollHeight - element.scrollTop - element.clientHeight
-    const pinned = distanceToBottom < 48
-    if (isPinnedToBottom.value !== pinned) {
-      isPinnedToBottom.value = pinned
-    }
-    if (showBackToLatest.value === pinned) {
-      showBackToLatest.value = !pinned
-    }
-  })
+  const element = listRef.value
+  if (!element) return
+  const movingUp = element.scrollTop < lastScrollTop - 1
+  lastScrollTop = element.scrollTop
+  if (movingUp) pauseFollowing()
+  else if (element.scrollHeight - element.scrollTop - element.clientHeight <= 2) {
+    isPinnedToBottom.value = true
+    showBackToLatest.value = false
+  }
 }
 
-// 用户主动向上滚（滚轮/触摸）时同步立即 unpin。
-// 必须同步：流式高频 delta 下 scrollSignature watch 会先于 handleScroll 的 rAF 落地，
-// 读到滞后的 isPinnedToBottom=true 而把视图重新拽回底部，导致向上滚被反复吞掉。
-function handleUserScrollUp(deltaY: number) {
-  if (deltaY < 0 && isPinnedToBottom.value) {
-    isPinnedToBottom.value = false
-    showBackToLatest.value = true
-  }
+function pauseFollowing() {
+  isPinnedToBottom.value = false
+  showBackToLatest.value = true
+  if (followRaf) window.cancelAnimationFrame(followRaf)
+  followRaf = 0
 }
 
 function handleWheel(event: WheelEvent) {
-  handleUserScrollUp(event.deltaY)
+  if (event.deltaY < 0) pauseFollowing()
 }
 
 let lastTouchY = 0
@@ -308,39 +270,46 @@ function handleTouchStart(event: TouchEvent) {
 function handleTouchMove(event: TouchEvent) {
   const y = event.touches[0]?.clientY ?? 0
   // 手指下移 = 内容上滚查看历史
-  handleUserScrollUp(lastTouchY - y)
+  if (y > lastTouchY) pauseFollowing()
   lastTouchY = y
 }
 
-function jumpToBottom() {
-  // 直接把内部滚动元素推到底，比库的 scrollToBottom() 更可靠：
-  // scrollToBottom() 依据库“已测量”的尺寸计算，流式增长时测量落后于内容，
-  // 会滚到偏短的旧底部。直接读实时 scrollHeight 则始终到真实底部。
-  const element = listRef.value
-  if (element) {
-    element.scrollTop = element.scrollHeight
-  } else {
-    scrollerRef.value?.scrollToBottom()
+function handleKeydown(event: KeyboardEvent) {
+  const target = event.target as HTMLElement
+  if (target.closest('input, textarea, select, [contenteditable="true"]')) return
+  if (
+    ['ArrowUp', 'PageUp', 'Home'].includes(event.key) ||
+    (event.key === ' ' && event.shiftKey)
+  ) {
+    pauseFollowing()
   }
 }
 
-async function scrollToLatest(smooth = true) {
-  await nextTick()
-  if (smooth) {
-    const element = listRef.value
-    if (element) {
-      element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' })
-    }
-  } else {
-    // 流式内容的高度重新测量是异步的（ResizeObserver）。先滚一次，
-    // 再等一帧让重测量落地后补滚一次，确保真正到达增长后的底部。
-    jumpToBottom()
-    requestAnimationFrame(() => {
-      if (isPinnedToBottom.value) jumpToBottom()
-    })
-  }
+function handlePointerDown(event: PointerEvent) {
+  // 原生滚动条拖动也应立即取消已排队的自动滚动。
+  if (event.target === listRef.value) pauseFollowing()
+}
+
+function followBottom() {
+  const element = listRef.value
+  if (!element || !isPinnedToBottom.value) return
+  element.scrollTop = element.scrollHeight
+  lastScrollTop = element.scrollTop
+}
+
+function scheduleFollowBottom() {
+  if (!isPinnedToBottom.value || followRaf) return
+  followRaf = window.requestAnimationFrame(() => {
+    followRaf = 0
+    followBottom()
+  })
+}
+
+function scrollToLatest() {
   isPinnedToBottom.value = true
   showBackToLatest.value = false
+  followBottom()
+  scheduleFollowBottom()
 }
 
 function estimateTokenCount(value: string) {
@@ -349,12 +318,12 @@ function estimateTokenCount(value: string) {
 }
 
 function bindScrollElement(el: HTMLElement) {
-  // 直接监听内部滚动元素，section 上的 @scroll 不会触发
   el.addEventListener('scroll', handleScroll, { passive: true })
-  // wheel/touch 同步捕获用户主动上滚，绕开 handleScroll 的 rAF 竞态
   el.addEventListener('wheel', handleWheel, { passive: true })
   el.addEventListener('touchstart', handleTouchStart, { passive: true })
   el.addEventListener('touchmove', handleTouchMove, { passive: true })
+  el.addEventListener('keydown', handleKeydown)
+  el.addEventListener('pointerdown', handlePointerDown, { passive: true })
 }
 
 function unbindScrollElement(el: HTMLElement) {
@@ -362,32 +331,33 @@ function unbindScrollElement(el: HTMLElement) {
   el.removeEventListener('wheel', handleWheel)
   el.removeEventListener('touchstart', handleTouchStart)
   el.removeEventListener('touchmove', handleTouchMove)
+  el.removeEventListener('keydown', handleKeydown)
+  el.removeEventListener('pointerdown', handlePointerDown)
 }
 
-// DynamicScroller 是 v-else 条件渲染：空会话时不存在，消息到达后才挂载。
-// onMounted 单次绑定会错过这个时机，改用 watch 跟随 scroller 的出现/消失动态绑定。
+// 观察真实内容与视口高度，在浏览器绘制前跟随 Markdown、工具详情和图片的异步增长。
+// 消息使用原生文档流，避免动态高度估算及节点回收造成空白、闪烁和位置跳动。
 watch(
-  scrollerRef,
-  async (scroller, previous) => {
-    if (previous?.$el) {
-      unbindScrollElement(previous.$el as HTMLElement)
-    }
-    const el = scroller?.$el as HTMLElement | undefined
-    if (el) {
-      listRef.value = el
-      bindScrollElement(el)
-      await nextTick()
-      void scrollToLatest(false)
-    } else {
-      listRef.value = undefined
-    }
+  [listRef, contentRef],
+  ([element, content], [previousElement]) => {
+    if (previousElement) unbindScrollElement(previousElement)
+    resizeObserver?.disconnect()
+    if (!element || !content) return
+    bindScrollElement(element)
+    resizeObserver = new ResizeObserver(followBottom)
+    resizeObserver.observe(element)
+    resizeObserver.observe(content)
+    followBottom()
   },
   { immediate: true, flush: 'post' }
 )
 
+watch(conversationItems, scheduleFollowBottom, { flush: 'post' })
+
 onBeforeUnmount(() => {
   window.clearInterval(timer)
-  if (scrollRaf) window.cancelAnimationFrame(scrollRaf)
+  if (followRaf) window.cancelAnimationFrame(followRaf)
+  resizeObserver?.disconnect()
   const el = listRef.value
   if (el) unbindScrollElement(el)
 })
@@ -402,31 +372,18 @@ onBeforeUnmount(() => {
       <div class="empty-hint">输入消息或使用 / 命令</div>
     </div>
 
-    <DynamicScroller
-      v-else
-      ref="scrollerRef"
-      :key="chatStore.currentSession?.id"
-      :items="conversationItems"
-      :min-item-size="80"
-      :buffer="1000"
-      key-field="id"
-      class="chat-scroller"
-    >
-      <template #before>
-        <div class="chat-scroller__spacer-top" />
-      </template>
-
-      <template #default="{ item, index, active }">
-        <DynamicScrollerItem :item="item" :active="active" :data-index="index">
-          <div class="chat-list__row">
-            <TurnActivityGroup v-if="item.type === 'turn_activity_group'" :group="item" />
-            <ToolActivityGroup v-else-if="item.type === 'tool_activity_group'" :group="item" />
-            <MessageItem v-else :message="item" />
-          </div>
-        </DynamicScrollerItem>
-      </template>
-
-      <template #after>
+    <div v-else ref="listRef" class="chat-scroller" tabindex="0">
+      <div ref="contentRef" class="chat-scroller__content">
+        <div
+          v-for="item in conversationItems"
+          :key="item.id"
+          class="chat-list__row"
+          :data-message-id="item.id"
+        >
+          <TurnActivityGroup v-if="item.type === 'turn_activity_group'" :group="item" />
+          <ToolActivityGroup v-else-if="item.type === 'tool_activity_group'" :group="item" />
+          <MessageItem v-else :message="item" />
+        </div>
         <div v-if="showThinkingIndicator" class="chat-list__row">
           <div class="streaming-indicator">
             <span class="streaming-indicator__spark" aria-hidden="true">✦</span>
@@ -435,11 +392,10 @@ onBeforeUnmount(() => {
             <span class="streaming-indicator__meta">↓ {{ thinkingTokenCount }} tokens</span>
           </div>
         </div>
-        <div class="chat-scroller__spacer-bottom" />
-      </template>
-    </DynamicScroller>
+      </div>
+    </div>
 
-    <button v-if="showBackToLatest" class="back-to-latest" @click="scrollToLatest(true)">
+    <button v-if="showBackToLatest" class="back-to-latest" @click="scrollToLatest()">
       <ArrowDown />
       回到最新
     </button>
@@ -458,29 +414,26 @@ onBeforeUnmount(() => {
   font-family: var(--chat-font-body);
 }
 
-/* DynamicScroller 自身接管滚动：用 flex:1 + min-height:0 拿到确定的有界高度，
-   否则百分比高度在 flex 容器下解析不出有效值，内部 overflow 无法滚动 */
 .chat-scroller {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
   scrollbar-color: var(--vscode-scrollbarSlider-background, rgba(128, 128, 128, 0.35)) transparent;
 }
 
-/* 每个消息行的居中容器，替代原 .chat-list__inner 的居中逻辑 */
+.chat-scroller__content {
+  display: flow-root;
+  min-height: 100%;
+  padding: 24px 0 12px;
+}
+
 .chat-list__row {
   width: 100%;
   max-width: min(860px, 100%);
   margin: 0 auto;
   padding: 0 20px 16px;
-}
-
-/* 顶部/底部留白 spacer（虚拟滚动下无法可靠给首/末项加 padding） */
-.chat-scroller__spacer-top {
-  height: 24px;
-}
-
-.chat-scroller__spacer-bottom {
-  height: 12px;
 }
 
 .empty-state {

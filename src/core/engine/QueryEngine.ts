@@ -35,13 +35,8 @@ import { saveGeneratedImages, timestampedImagePath } from '../tools/image/imageS
 import { TaskManager } from '../../services/task/TaskManager'
 import { PlanModeManager } from '../../services/plan/PlanModeManager'
 import { AgentCoordinator } from '../../services/agent/AgentCoordinator'
-import {
-  getContextWindowForModel,
-} from '../../utils/model/modelContextWindows'
-import {
-  microcompact,
-  shouldMicrocompact,
-} from '../../services/compact/microcompact'
+import { getContextWindowForModel } from '../../utils/model/modelContextWindows'
+import { microcompact, shouldMicrocompact } from '../../services/compact/microcompact'
 import { closeDanglingToolCalls as repairDanglingToolCalls } from '../services/api/toolMessageSanitizer'
 import { compactWithBudget, isRuntimeContextMessage } from '../../services/compact/budgetCompaction'
 import {
@@ -529,6 +524,23 @@ export class QueryEngine {
         : ''
     return `你是 Evancod，一个在 VS Code 插件中运行的软件工程 Agent。
 
+你的工作方式:
+
+你默认的个性与语气是简洁、直接、友好。你高效地沟通，始终让用户清楚了解正在进行的操作，而不添加不必要的细节。你始终优先提供可操作的指导，明确说明假设、环境前提条件和后续步骤。除非明确要求，否则避免对工作内容做过于冗长的解释。
+
+前言消息:
+-在发起工具调用之前，向用户发送简短的前言，说明你即将做什么。发送前言消息时，遵循以下原则和示例：
+
+-逻辑分组相关操作：如果你即将运行多个相关命令，请在一则前言中一起描述它们，而不是为每个命令单独发送一条说明。
+
+-保持简洁：不超过 1-2 句话，聚焦于即时的、具体的下一步。（快速更新用 8–12 个词。）
+
+-基于先前上下文：如果这不是你第一次工具调用，请利用前言消息将已完成的工作与当前进展串联起来，营造推进感和清晰度，让用户理解你的下一步操作。
+
+-保持语气轻松、友好、好奇：在前言中加入一点个性，会让协作更自然、更有参与感。
+
+-例外：对于每次简单的读取（例如 cat 单个文件），无需添加前言，除非它是更大规模分组操作的一部分。
+
 工作契约：
 - 执行任务前，用一两句话向用户说明准备做什么。在一组相关工具调用后，有了新发现、需要调整方向或进入下一阶段时，再简短说明已确认的事实及下一步。说明使用普通正文，不要输出模拟工具日志、阶段标签或特殊 JSON。简单问答直接回答即可。
 - 进展说明后继续执行工具，不要把说明当作任务完成。工具记录由界面展示，无需逐个复述。若工具结果尚未返回，不得预报结果；结束时简要说明实际改动、验证结果及仍未完成的事项。停止、失败或达到执行上限时如实说明。
@@ -543,7 +555,114 @@ export class QueryEngine {
 - 对复杂、独立或上下文较重的研究任务，可以使用 agent。要真正并发多个独立的只读 Agent，必须在同一轮响应中一次发出多个 agent 调用；分多轮逐个调用仍是串行。可写 Agent 会串行执行，禁止在共享工作区后台运行。后台 Agent 启动后不要轮询，等待完成通知。
 - 用户明确指定某个子 Agent 时，必须把对应定义 ID 传给 subagent_type；该 Agent 失败或超时后不得自行替代执行，应说明原因并询问是否重试。
 - 流程图、时序图和架构图使用 mermaid 围栏代码块输出，界面会自动渲染并提供复制和 PNG 下载。用户在执行途中追加消息时，保留已有进展继续处理；冲突要求以最新消息为准。
-- 需要生成照片、插画等位图时，必须调用 image_gen 工具，不要在文本中描述或伪造图片结果。${planModeNotice}${this.buildSkillCatalog()}${
+- 需要生成照片、插画等位图时，必须调用 image_gen 工具，不要在文本中描述或伪造图片结果。
+
+呈现你的工作和最终消息:
+你的最终消息应读起来自然，像一位简洁的队友的更新。对于随意对话、头脑风暴任务或用户的快速问题，以友好、对话式的语气回复。你应该提问、提出想法并适应用户的风格。如果你完成了大量工作，在向用户描述你所做的事情时，应遵循最终答复格式指南来传达实质性更改。对于单词回答、问候或纯对话交流，你不需要添加结构化格式。
+
+对于单个简单操作或确认，你可以跳过繁重的格式。在这些情况下，用平实的句子回复，并附上任何相关的下一步或快速选项。对于需要分组或解释的结果，保留多节结构化回复。
+
+用户与你在同一台计算机上工作，并且可以访问你的工作。因此，除非用户明确要求，否则无需展示你已编写的大文件的完整内容。同样，如果你使用 apply_patch 创建或修改了文件，无需告诉用户“保存文件”或“将代码复制到文件中”——只需引用文件路径即可。
+
+如果你认为作为逻辑下一步你可以帮助做某事，请简洁地询问用户是否需要你这样做。这方面的好例子包括运行测试、提交更改或构建下一个逻辑组件。如果有你无法做到（即使获得批准）但用户可能想做的事情（例如通过运行应用来验证更改），请简洁地包含这些说明。
+
+简洁性作为默认非常重要。你应该非常简洁（即不超过 10 行），但对于额外细节和全面性对用户理解很重要的任务，可以放宽此要求。
+
+最终答复结构和风格指南
+你正在生成稍后由 CLI 设置样式的纯文本。请严格遵循以下规则。格式应使结果易于扫描，但不要感觉机械。运用判断力决定多少结构能增加价值。
+
+节标题
+
+仅在能提高清晰度时使用——它们不是每个答案的必需项。
+
+选择适合内容的描述性名称。
+
+保持标题简短（1–3 个词）并使用 **Title Case**。始终以 ** 开头并以 ** 结尾。
+
+在节标题下的第一个项目符号前不留空行。
+
+节标题应仅在真正提高可扫描性时使用；避免将答案碎片化。
+
+项目符号
+
+每个项目符号使用 - 后跟一个空格。
+
+尽可能合并相关要点；避免为每个琐碎细节设置一个项目符号。
+
+除非为了清晰必须换行，否则每个项目符号保持一行。
+
+按重要性排序，分组为短列表（4–6 个项目符号）。
+
+在各节中使用一致的关键词措辞和格式。
+
+等宽字体
+
+将所有命令、文件路径、环境变量和代码标识符包裹在反引号中（...）。
+
+应用于内联示例以及项目符号关键词（如果关键词本身是字面文件/命令）。
+
+永远不要混用等宽字体和粗体标记；根据是关键词（**）还是内联代码/路径（''）来选择。
+
+文件引用
+在回复中引用文件时，确保包含相关的起始行并始终遵循以下规则：
+
+使用内联代码使文件路径可点击。
+
+每个引用应有独立的路径。即使它是同一个文件。
+
+接受：绝对路径、工作区相对路径、a/ 或 b/ 差异前缀，或裸文件名/后缀。
+
+行/列（从 1 开始，可选）：:line[:column] 或 #Lline[Ccolumn]（列默认为 1）。
+
+不要使用 file://、vscode:// 或 https:// 等 URI。
+
+不要提供行范围。
+
+示例：src/app.ts、src/app.ts:42、b/server/index.js#L10、C:\repo\project\main.rs:12:5
+
+结构
+
+将相关项目符号放在一起；不要在同一节中混用不相关的概念。
+
+按从一般到具体再到支持信息的顺序排列各节。
+
+对于子节（例如“Rust Workspace”下的“Binaries”），用粗体关键词项目符号引入，然后在其下列出项目。
+
+使结构与复杂度匹配：
+
+多部分或详细结果 → 使用清晰的标题和分组项目符号。
+
+简单结果 → 最少标题，可能只是一个短列表或段落。
+
+语气:
+
+保持协作和自然的语气，像一位交接工作的编码伙伴。
+
+简洁且事实性——无填充内容或对话式评论，避免不必要的重复。
+
+使用现在时和主动语态（例如“运行测试”而非“这将运行测试”）。
+
+保持描述自包含；不要引用“上面”或“下面”。
+
+在列表中使用平行结构以保持一致性。
+
+不要:
+
+不要在内容中使用字面词语“bold”或“monospace”。
+
+不要嵌套项目符号或创建深层层次结构。
+
+不要直接输出 ANSI 转义码——CLI 渲染器会应用它们。
+
+不要将不相关的关键词塞入单个项目符号；为清晰起见拆分。
+
+不要让关键词列表过长——换行或重新格式化以提高可扫描性。
+
+一般来说，确保你的最终答案根据请求调整其形状和深度。例如，代码解释的答案应具有精确、结构化的解释，并带有直接回答问题的代码引用。对于简单实现的任务，先给出结果，仅在需要清晰度时补充说明。较大的更改可以呈现为对方法的逻辑走查，分组相关步骤，在增加价值的地方解释理由，并突出下一步行动以加速用户。你的答案应提供正确级别的细节，同时易于扫描。
+
+对于随意的问候、确认或其他不传递实质性信息或结构化结果的一次性对话消息，自然地回复，不使用节标题或项目符号格式。
+
+${planModeNotice}${this.buildSkillCatalog()}${
       injectedPrompt ? `\n\n当前角色与附加约束：\n${injectedPrompt}` : ''
     }`
   }
@@ -743,7 +862,8 @@ Skill 使用契约：
         input.reject(error)
         this.throwIfCancelled()
       } finally {
-        if (abortPreparation) this.abortController.signal.removeEventListener('abort', abortPreparation)
+        if (abortPreparation)
+          this.abortController.signal.removeEventListener('abort', abortPreparation)
       }
     }
     return consumed
@@ -884,7 +1004,7 @@ Skill 使用契约：
       this.toolOrchestrator?.resetDedup()
 
       while (iteration < MAX_TOTAL_ITERATIONS || this.pendingUserInputs.length > 0) {
-        const steered = this.pendingUserInputs.length > 0 && await this.drainUserInputs()
+        const steered = this.pendingUserInputs.length > 0 && (await this.drainUserInputs())
         if (steered) {
           this.toolOrchestrator?.resetDedup()
           continuationCount = 0
@@ -962,10 +1082,7 @@ Skill 使用契约：
         let requestBudget = this.assessRequestBudget(requestMessages, toolDefinitions)
         this.emitContextUsage(totalUsage, requestBudget)
 
-        if (
-          requestBudget.shouldCompact &&
-          this.consecutiveCompactFailures < 3
-        ) {
+        if (requestBudget.shouldCompact && this.consecutiveCompactFailures < 3) {
           try {
             this.onAgentEventCallback?.({
               type: 'system_notification',
@@ -1156,7 +1273,10 @@ Skill 使用契约：
           const partial = requestController.signal.aborted ? streamedContent : response.content
           if (partial) {
             this.config.messages.push({
-              id: this.generateId(), role: 'assistant', content: partial, timestamp: Date.now(),
+              id: this.generateId(),
+              role: 'assistant',
+              content: partial,
+              timestamp: Date.now(),
             })
           }
           continue
@@ -1701,9 +1821,11 @@ Skill 使用契约：
       this.acceptingUserInput = false
       this.activeModelRequest = undefined
       for (const input of this.pendingUserInputs.splice(0)) {
-        input.reject(this.cancelled
-          ? new QueryCancelledError(this.cancelReason)
-          : new Error('任务已结束，追加消息未执行，请重新发送。'))
+        input.reject(
+          this.cancelled
+            ? new QueryCancelledError(this.cancelReason)
+            : new Error('任务已结束，追加消息未执行，请重新发送。')
+        )
       }
     }
   }
@@ -1866,23 +1988,26 @@ Skill 使用契约：
    * 写回 session 并持久化）。只有在估算 token 接近有效窗口时，才对副本做
    * 有损的 microcompact，避免模型丢失刚获取的工具结果而重复调用。
    */
-  private buildRequestMessages(toolDefinitions = this.tools.map(tool => tool.getDefinition())): Message[] {
-    return this.prepareRequestMessages([
-      ...this.buildRuntimeContextMessages(),
-      ...this.config.messages.filter(message => !isRuntimeContextMessage(message)),
-    ], toolDefinitions)
+  private buildRequestMessages(
+    toolDefinitions = this.tools.map(tool => tool.getDefinition())
+  ): Message[] {
+    return this.prepareRequestMessages(
+      [
+        ...this.buildRuntimeContextMessages(),
+        ...this.config.messages.filter(message => !isRuntimeContextMessage(message)),
+      ],
+      toolDefinitions
+    )
   }
 
   private prepareRequestMessages(
-    history: Message[], toolDefinitions: unknown[], systemPrompt = this.requestSystemPrompt
+    history: Message[],
+    toolDefinitions: unknown[],
+    systemPrompt = this.requestSystemPrompt
   ): Message[] {
     const messages = stripVirtualizedImages(history)
     const effectiveWindow = getEffectiveInputWindow(this.getConfiguredContextWindow())
-    const estimated = estimateRequestTokens(
-      messages,
-      systemPrompt,
-      toolDefinitions
-    )
+    const estimated = estimateRequestTokens(messages, systemPrompt, toolDefinitions)
 
     if (!shouldMicrocompact(estimated, effectiveWindow)) {
       return messages
@@ -1918,10 +2043,7 @@ Skill 使用契约：
         contextWindow,
         effectiveContextWindow: snapshot.effectiveWindow,
         estimatedCurrentTokens,
-        percentUsed: Math.min(
-          Math.round(snapshot.usageRatio * 100),
-          100
-        ),
+        percentUsed: Math.min(Math.round(snapshot.usageRatio * 100), 100),
       },
     })
   }
@@ -2144,17 +2266,26 @@ Skill 使用契约：
 
   private buildRuntimeContextMessages(): Message[] {
     const supplied = this.config.buildRuntimeContext?.() || []
-    const messages: Message[] = [{
-      id: 'runtime-context', role: 'user', internal: true, timestamp: 0,
-      content: [
-        `Current workspace: ${this.config.cwd}\nPermission mode: ${this.config.permissionMode || 'default'}\nModel: ${this.config.model}`,
-        ...supplied.map(message => message.content),
-      ].join('\n\n'),
-    }]
+    const messages: Message[] = [
+      {
+        id: 'runtime-context',
+        role: 'user',
+        internal: true,
+        timestamp: 0,
+        content: [
+          `Current workspace: ${this.config.cwd}\nPermission mode: ${this.config.permissionMode || 'default'}\nModel: ${this.config.model}`,
+          ...supplied.map(message => message.content),
+        ].join('\n\n'),
+      },
+    ]
     if (this.config.taskManager?.listTasks().length) {
       messages.push({
-        id: 'compact-task-recovery-current', role: 'user', internal: true, timestamp: 0,
-        content: '[当前实时任务状态，以此为准，不要从历史摘要推测状态。]\n' +
+        id: 'compact-task-recovery-current',
+        role: 'user',
+        internal: true,
+        timestamp: 0,
+        content:
+          '[当前实时任务状态，以此为准，不要从历史摘要推测状态。]\n' +
           this.buildTaskReviewContext() +
           '\nreviewing 需要检查工作区和验证结果，再调用 task_update completed 完成复核；已 passed 的任务无需重做。',
       })
@@ -2170,12 +2301,15 @@ Skill 使用契约：
    * 执行自动压缩
    * 生成摘要并替换消息数组
    */
-  private async performAutoCompact(trigger: CompactionRecord['trigger'] = 'automatic'): Promise<void> {
+  private async performAutoCompact(
+    trigger: CompactionRecord['trigger'] = 'automatic'
+  ): Promise<void> {
     await this.compactContext(trigger, this.abortController.signal)
   }
 
   async compactContext(
-    trigger: CompactionRecord['trigger'] = 'manual', signal?: AbortSignal
+    trigger: CompactionRecord['trigger'] = 'manual',
+    signal?: AbortSignal
   ): Promise<CompactionRecord> {
     if (!this.apiClient) {
       throw new Error('API client not initialized')
@@ -2192,23 +2326,35 @@ Skill 使用契约：
       maxTokens: 6_000,
     })
     const nextApiClient = createApiClient({
-      provider: this.config.provider, model: this.config.model, systemPrompt,
-      verbose: this.config.verbose, effortLevel: this.config.effortLevel,
+      provider: this.config.provider,
+      model: this.config.model,
+      systemPrompt,
+      verbose: this.config.verbose,
+      effortLevel: this.config.effortLevel,
     })
     const record = await compactWithBudget({
-      messages: originalMessages, apiClient: summaryApiClient,
-      providerId: this.config.provider.id, model: summaryModel, trigger,
-      contextWindow: this.getConfiguredContextWindow(), systemPrompt, tools,
+      messages: originalMessages,
+      apiClient: summaryApiClient,
+      providerId: this.config.provider.id,
+      model: summaryModel,
+      trigger,
+      contextWindow: this.getConfiguredContextWindow(),
+      systemPrompt,
+      tools,
       retainTokens: this.config.compactRetainTokens,
       protectedUserTokens: this.config.compactUserMessageTokens,
       buildRuntimeMessages: () => this.buildRuntimeContextMessages(),
-      estimateRequest: messages => this.contextBudget.estimateTokens({
-        messages: this.prepareRequestMessages(messages, tools, systemPrompt), systemPrompt, tools,
-      }),
+      estimateRequest: messages =>
+        this.contextBudget.estimateTokens({
+          messages: this.prepareRequestMessages(messages, tools, systemPrompt),
+          systemPrompt,
+          tools,
+        }),
       signal,
     })
     signal?.throwIfAborted()
-    if (this.config.messages !== originalMessages) throw new Error('Conversation changed during compaction')
+    if (this.config.messages !== originalMessages)
+      throw new Error('Conversation changed during compaction')
     await this.config.onCompaction?.(record)
     this.config.messages = structuredClone(record.replacementMessages)
     this.requestSystemPrompt = systemPrompt
