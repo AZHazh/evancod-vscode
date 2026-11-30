@@ -202,6 +202,31 @@ describe('task completion review', () => {
 })
 
 describe('compaction transcript', () => {
+  it('does not repeat a deterministic summary failure until history changes or a manual retry', async () => {
+    const apiModule = requireModule('../core/services/api')
+    const summary = mock.fn(async () => ({ content: '' }))
+    const factory = mock.method(apiModule, 'createApiClient', () => ({ sendMessageStream: summary }))
+    const original = [
+      { id: 'goal', role: 'user', content: 'Keep constraints', timestamp: 0 },
+      { id: 'old', role: 'assistant', content: '历史'.repeat(10_000), timestamp: 1 },
+      { id: 'recent', role: 'assistant', content: 'progress', timestamp: 2 },
+    ]
+    const engine = Object.assign(Object.create(QueryEngineConstructor.prototype), {
+      apiClient: {}, tools: [], requestSystemPrompt: '', contextBudget: new ContextBudgetManager(),
+      config: { cwd: '/workspace', model: 'test',
+        provider: { id: 'test', models: {}, autoCompactWindow: 100_000 }, messages: original },
+    })
+    try {
+      await assert.rejects(engine.compactContext('automatic'), /未返回文本/)
+      assert.equal(summary.mock.callCount(), 1)
+      await assert.rejects(engine.compactContext('context-overflow'), /未返回文本/)
+      assert.equal(summary.mock.callCount(), 1)
+      await assert.rejects(engine.compactContext('manual'), /未返回文本/)
+      assert.equal(summary.mock.callCount(), 2)
+      assert.equal(engine.config.messages, original)
+    } finally { factory.mock.restore() }
+  })
+
   it('adopts a manual checkpoint only after persistence and keeps the archive immutable', async () => {
     const apiModule = requireModule('../core/services/api')
     const factory = mock.method(apiModule, 'createApiClient', () => ({
@@ -266,6 +291,7 @@ describe('compaction transcript', () => {
       toolOrchestrator: { resetDedup },
       config: {
         model: 'test-model',
+        cwd: '/workspace',
         provider: { models: {}, autoCompactWindow: 100_000 },
         taskManager: manager,
         compactKeepRecentMessages: 5,
@@ -283,7 +309,7 @@ describe('compaction transcript', () => {
     })
     try {
       await engine.performAutoCompact()
-      assert.equal(summaryRequest.mock.callCount(), 1)
+      assert.ok(summaryRequest.mock.callCount() > 1)
       assert.equal(resetDedup.mock.callCount(), 1)
       const recovered = engine.config.messages.find((message: { id: string }) => message.id === 'compact-task-recovery-current')
       assert.equal(recovered.internal, true)

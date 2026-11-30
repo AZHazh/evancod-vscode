@@ -6,11 +6,14 @@ import * as path from 'node:path'
 import { normalizeOpenAIUsage } from '../core/services/api/shared'
 import { OpenAIChatClient } from '../core/services/api/OpenAIChatClient'
 import { OpenAIResponsesClient } from '../core/services/api/OpenAIResponsesClient'
+import { AnthropicClient } from '../core/services/api/AnthropicClient'
+import { appendRuntimeContext, runtimeSnapshot } from '../services/context/runtimeContext'
+import { ReadToolResultTool } from '../core/tools/execution/ReadToolResultTool'
 import {
   prepareToolResultForContext,
-  setToolResultDevMode,
 } from '../core/tools/execution/toolResultContext'
 import { ToolOrchestrator } from '../core/tools/execution/ToolOrchestrator'
+import { ToolExecutor } from '../core/tools/execution/ToolExecutor'
 import { microcompact } from '../services/compact/microcompact'
 import {
   buildRollingCompactionInput,
@@ -99,7 +102,6 @@ function createAgentDefinition(
 
 afterEach(async () => {
   globalThis.fetch = originalFetch
-  setToolResultDevMode(false)
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -865,17 +867,137 @@ describe('Agent runtime regression invariants', () => {
   })
 
   it('archives oversized tool results and keeps an exact recovery copy', async () => {
-    setToolResultDevMode(true)
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'evancod-result-'))
     temporaryDirectories.push(cwd)
     const original = `start\n${'0123456789'.repeat(9000)}\nend`
-    const prepared = await prepareToolResultForContext(cwd, 'call:1', 'bash', original)
+    const prepared = await prepareToolResultForContext(cwd, 'call:1', 'bash', original, cwd)
 
     assert.ok(prepared.archivedPath)
     assert.ok(prepared.content.length < original.length)
-    assert.match(prepared.content, /read_file/)
-    const archived = await fs.readFile(path.join(cwd, prepared.archivedPath!), 'utf8')
+    assert.match(prepared.content, /read_tool_result/)
+    const archived = await fs.readFile(prepared.archivedPath!, 'utf8')
     assert.equal(archived, original)
+  })
+
+  it('bounds production error results, supports recovery and rejects archive traversal', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'evancod-production-result-'))
+    temporaryDirectories.push(directory)
+    const original = `${'输出'.repeat(200_000)}\nError: important failure\n${'尾部'.repeat(100_000)}`
+    const prepared = await prepareToolResultForContext(directory, 'failed-call', 'bash', original, directory)
+    assert.ok(prepared.content.length < 11_000)
+    assert.match(prepared.content, /important failure/)
+    assert.equal(await fs.readFile(prepared.archivedPath!, 'utf8'), original)
+    const reader = new ReadToolResultTool(directory)
+    const result = await reader.execute({ archive_id: path.basename(prepared.archivedPath!), offset: 399_998, limit: 100 })
+    assert.equal(result.success, true)
+    assert.match(result.content!, /important failure/)
+    assert.equal((await reader.execute({ archive_id: `../${path.basename(prepared.archivedPath!)}` })).success, false)
+    assert.equal((await reader.execute({ archive_id: path.basename(prepared.archivedPath!), offset: -1 })).success, false)
+    const blocked = path.join(directory, 'not-a-directory')
+    await fs.writeFile(blocked, '')
+    await assert.rejects(prepareToolResultForContext(directory, 'failed-call', 'bash', original, blocked))
+  })
+
+  it('preserves sent runtime prefixes across state updates, new turns and cold recovery', () => {
+    const snapshot = (content: string) => runtimeSnapshot({
+      id: 'runtime-context', role: 'user', internal: true, content, timestamp: 0,
+    })
+    const original: Message[] = [{ id: 'goal', role: 'user', content: 'initial goal', timestamp: 1 }]
+    const first = appendRuntimeContext(original, [snapshot('pending')])
+    const second = appendRuntimeContext([...first, { id: 'answer', role: 'assistant', content: 'working', timestamp: 2 }], [snapshot('in_progress')])
+    assert.deepEqual(second.slice(0, first.length), first)
+    assert.equal(second.at(-1)?.content, 'in_progress')
+    const recovered = JSON.parse(JSON.stringify(second)) as Message[]
+    assert.deepEqual(appendRuntimeContext(recovered, [snapshot('in_progress')]), second)
+    const nextTurn = appendRuntimeContext([...recovered, { id: 'next', role: 'user', content: 'new goal', timestamp: 3 }], [snapshot('new contract')])
+    assert.deepEqual(nextTurn.slice(0, second.length), second)
+    const reverted = appendRuntimeContext(nextTurn, [snapshot('pending')])
+    assert.equal(new Set(reverted.map(message => message.id)).size, reverted.length)
+  })
+
+  it('keeps executed output in the tool display when archival fails without reinjecting it', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'evancod-result-failure-'))
+    temporaryDirectories.push(directory)
+    const blocked = path.join(directory, 'not-a-directory')
+    await fs.writeFile(blocked, '')
+    const original = 'large tool output'.repeat(10_000)
+    const tool = new RegistryTestTool('big_result')
+    tool.execute = async () => ({ success: true, content: original })
+    const events: any[] = []
+    const executor = new ToolExecutor([tool], {} as any, directory, {
+      requestPermission: async () => ({ approved: true }),
+      requestInteraction: async () => ({ approved: true }),
+      emitEvent: event => events.push(event), notifyTaskListChange: () => {},
+    }, blocked)
+    const result = await executor.runToolUse({ id: 'big', name: tool.name, input: {} })
+    assert.equal(result.isError, true)
+    assert.ok(result.content.length < 1000)
+    assert.match(result.content, /工具已经执行.*归档失败/)
+    assert.ok(events.find(event => event.type === 'tool_result').content.includes(original))
+  })
+
+  it('sends stable cache keys and session headers in both OpenAI protocols', async () => {
+    const requests: Array<{ body: any; headers: any }> = []
+    globalThis.fetch = (async (_url: unknown, init: RequestInit) => {
+      requests.push({ body: JSON.parse(init.body as string), headers: init.headers })
+      return new Response(JSON.stringify({ output: [], choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    }) as typeof fetch
+    const provider = { baseUrl: 'https://cache-test.invalid', apiKey: 'test' } as Provider
+    for (const Constructor of [OpenAIResponsesClient, OpenAIChatClient]) {
+      const client = new Constructor({ provider, model: 'test', sessionId: 'session-one', promptCacheKey: 'session-one' })
+      await client.sendMessage([])
+      await client.sendMessage([])
+    }
+    assert.equal(requests.length, 4)
+    for (const request of requests) {
+      assert.equal(request.body.prompt_cache_key, 'session-one')
+      assert.equal(request.headers.session_id, 'session-one')
+    }
+  })
+
+  it('falls back once when a gateway rejects prompt_cache_key and remembers compatibility', async () => {
+    const requests: any[] = []
+    globalThis.fetch = (async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string)
+      requests.push(body)
+      return body.prompt_cache_key
+        ? new Response(JSON.stringify({ error: { message: 'Unknown parameter: prompt_cache_key' } }), { status: 400 })
+        : new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    }) as typeof fetch
+    const config = { provider: { baseUrl: 'https://legacy-cache-test.invalid', apiKey: 'test' } as Provider,
+      model: 'test', promptCacheKey: 'stable' }
+    await new OpenAIChatClient(config).sendMessage([])
+    await new OpenAIChatClient(config).sendMessage([])
+    assert.deepEqual(requests.map(body => body.prompt_cache_key), ['stable', undefined, undefined])
+  })
+
+  it('disables summary tools in all protocols and keeps Anthropic thinking inside the output limit', async () => {
+    const tools = [{ name: 'read_file', description: 'read', input_schema: { type: 'object', properties: {}, required: [] } }]
+    for (const Constructor of [OpenAIResponsesClient, OpenAIChatClient]) {
+      let request: any
+      globalThis.fetch = async (_url, init) => {
+        request = JSON.parse(String(init?.body))
+        const data = Constructor === OpenAIResponsesClient
+          ? { type: 'response.completed', response: { output: [] } }
+          : { choices: [{ finish_reason: 'stop', delta: {} }] }
+        return new Response(`data: ${JSON.stringify(data)}\n\ndata: [DONE]\n\n`)
+      }
+      await new Constructor({ provider: { apiKey: 'test', baseUrl: 'https://tool-choice.invalid' } as Provider,
+        model: 'test', maxTokens: 12_000 }).sendMessageStream([], () => {}, tools, { toolChoice: 'none' })
+      assert.equal(request.tool_choice, 'none')
+    }
+    const client = new AnthropicClient({ provider: { apiKey: 'test', type: 'custom',
+      modelCapabilities: { 'test-thinking': ['thinking'] } } as unknown as Provider,
+      model: 'test-thinking', maxTokens: 8_000, effortLevel: 'high' })
+    let request: any
+    const sdkClient = (client as any).client
+    sdkClient.messages.stream = (body: any) => {
+      request = body
+      return (async function* () { yield { type: 'message_stop' } })()
+    }
+    await client.sendMessageStream([], () => {}, tools, { toolChoice: 'none' })
+    assert.deepEqual(request.tool_choice, { type: 'none' })
+    assert.ok(request.thinking.budget_tokens < request.max_tokens)
   })
 
   it('keeps failed and recent tool results while summarizing older successes', () => {

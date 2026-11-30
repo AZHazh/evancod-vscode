@@ -41,7 +41,8 @@ export class ToolExecutor {
     private tools: Tool[],
     private bashTool: BashTool,
     private cwd: string,
-    private callbacks: ToolExecutorCallbacks
+    private callbacks: ToolExecutorCallbacks,
+    private archiveDirectory?: string
   ) {}
 
   async runToolUse(toolCall: ToolCall): Promise<ToolExecutionResult> {
@@ -98,12 +99,19 @@ export class ToolExecutor {
       const webviewContent = this.formatToolResultContent(toolResult, { forWebview: true })
       // 回灌给 LLM 的内容剔除 _webviewOnly 与 image（大体积 base64），避免灌入模型上下文
       const rawLlmContent = this.formatToolResultContent(toolResult, { forWebview: false })
-      const prepared = await prepareToolResultForContext(
-        this.cwd,
-        id,
-        name,
-        rawLlmContent
-      )
+      let prepared
+      try {
+        prepared = await prepareToolResultForContext(
+          this.cwd, id, name, rawLlmContent, this.archiveDirectory
+        )
+      } catch (error) {
+        const content = `工具已经执行，但完整结果归档失败：${error instanceof Error ? error.message : String(error)}。` +
+          '原始输出已保留在会话的工具展示中。请先修复存储问题，不要重复执行可能有副作用的原工具。'
+        this.callbacks.emitEvent({ type: 'tool_result', toolUseId: id,
+          content: `${webviewContent}\n\n${content}`, isError: true, outcome: 'error' })
+        this.callbacks.notifyTaskListChange(name)
+        return { toolCallId: id, toolName: name, content, isError: true, outcome: 'error' }
+      }
       const llmContent = prepared.content
       // 若结果含图片，构造 vision block：文本占位 + image block，让模型真正"看见"图片
       const contentBlocks = this.buildVisionBlocks(toolResult, llmContent)

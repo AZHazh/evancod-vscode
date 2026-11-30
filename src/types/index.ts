@@ -260,6 +260,8 @@ export interface Message {
   timestamp: number
   /** 仅供模型运行时控制流程；会持久化以支持恢复，但不在 UI 展示。 */
   internal?: boolean
+  /** 已发送的运行时快照，随历史持久化，恢复后只追加发生变化的状态。 */
+  runtimeContext?: { key: string; digest: string }
   toolCalls?: ToolCall[]
   toolCallId?: string
   toolName?: string

@@ -31,17 +31,18 @@ import type { CompactionRecord, Provider } from '../../types'
 import type { AgentServerEvent } from '../../types/messages'
 import { createApiClient } from '../services/api'
 import type { ApiClientResponse, ImageStreamEvent } from '../services/api'
+import { isRetryableStreamError } from '../services/api/shared'
 import { saveGeneratedImages, timestampedImagePath } from '../tools/image/imageStorage'
 import { TaskManager } from '../../services/task/TaskManager'
 import { PlanModeManager } from '../../services/plan/PlanModeManager'
 import { AgentCoordinator } from '../../services/agent/AgentCoordinator'
 import { getContextWindowForModel } from '../../utils/model/modelContextWindows'
-import { microcompact, shouldMicrocompact } from '../../services/compact/microcompact'
 import { closeDanglingToolCalls as repairDanglingToolCalls } from '../services/api/toolMessageSanitizer'
-import { compactWithBudget, isRuntimeContextMessage } from '../../services/compact/budgetCompaction'
+import { compactWithBudget, conversationDigest, isRuntimeContextMessage } from '../../services/compact/budgetCompaction'
+import { COMPACTION_SYSTEM_PROMPT } from '../../services/compact/compact'
+import { appendRuntimeContext, runtimeSnapshot } from '../../services/context/runtimeContext'
 import {
   ContextBudgetManager,
-  estimateRequestTokens,
   getEffectiveInputWindow,
 } from '../../services/context/ContextBudgetManager'
 import {
@@ -57,7 +58,9 @@ import { MemoryManager } from '../../services/memory/MemoryManager'
 import { ToolExecutor } from '../tools/execution/ToolExecutor'
 import { ToolOrchestrator, type RunToolsOutcome } from '../tools/execution/ToolOrchestrator'
 import { performanceLog, performanceSnapshot } from '../../utils/performanceLogger'
-import { setToolResultDevMode } from '../tools/execution/toolResultContext'
+import { archiveToolResults, getToolResultArchiveDirectory } from '../tools/execution/toolResultContext'
+import { getModelMaxOutputTokens } from '../../utils/model/modelTokens'
+import { ReadToolResultTool } from '../tools/execution/ReadToolResultTool'
 import {
   DEFAULT_MAX_EXECUTION_SEGMENTS,
   DEFAULT_MAX_ITERATIONS,
@@ -191,13 +194,14 @@ export interface QueryEngineConfig {
 
   /**
    * 是否为开发模式（可选）
-   * 控制是否创建调试文件（performance.log、.tmp/evancod-tool-results）
+   * 控制是否创建调试文件（performance.log）；工具结果归档不受此设置影响。
    */
   isDevelopment?: boolean
 
   /** @deprecated Use compactRetainTokens instead. */
   compactKeepRecentMessages?: number
   compactRetainTokens?: number
+  toolResultStorageRoot?: string
   compactUserMessageTokens?: number
   buildRuntimeContext?: () => Message[]
   onCompaction?: (record: CompactionRecord) => Promise<void>
@@ -350,6 +354,7 @@ export class QueryEngine {
     reject: (error: unknown) => void
   }> = []
   private consecutiveCompactFailures = 0
+  private lastCompactionFailure?: { digest: string; error: unknown }
   private lastTerminationReason: QueryTerminationReason = 'model_completed'
 
   private readonly contextBudget = new ContextBudgetManager()
@@ -453,9 +458,6 @@ export class QueryEngine {
    * Phase 6.5: 添加 LSP、Web、Notebook 工具
    */
   private initializeTools() {
-    // 设置工具结果归档的开发模式标志
-    setToolResultDevMode(this.config.isDevelopment ?? false)
-
     this.fs = new VSCodeFileSystemAdapter()
     const registry = createBuiltinToolRegistry()
     const snapshot =
@@ -463,6 +465,7 @@ export class QueryEngine {
       new RuntimeProfileResolver(registry).resolve({ readOnly: this.config.readOnly }).toolSnapshot
     const instantiated = snapshot.instantiate({
       sessionId: this.config.sessionId,
+      toolResultArchiveDirectory: this.getToolResultArchiveDirectory(),
       cwd: this.config.cwd,
       provider: this.config.provider,
       model: this.config.model,
@@ -488,6 +491,11 @@ export class QueryEngine {
         ])
     )
     this.tools = enabledTools
+    // 归档读取属于上下文恢复能力，即使用户使用自定义工具快照也必须可用。
+    if (!this.tools.some(tool => tool.name === 'read_tool_result')) {
+      this.tools.push(new ReadToolResultTool(this.getToolResultArchiveDirectory()))
+      this.toolPolicies.set('read_tool_result', { capabilities: ['read'], source: 'builtin' })
+    }
     for (const warning of instantiated.warnings) {
       if (this.config.verbose) console.warn(`[QueryEngine] ${warning}`)
     }
@@ -508,7 +516,7 @@ export class QueryEngine {
         this.requestInteraction(toolName, toolUseId, input),
       emitEvent: event => this.onAgentEventCallback?.(event),
       notifyTaskListChange: toolName => this.notifyTaskListChange(toolName),
-    })
+    }, this.getToolResultArchiveDirectory())
     this.toolOrchestrator = new ToolOrchestrator(
       this.tools,
       this.toolExecutor,
@@ -721,6 +729,9 @@ Skill 使用契约：
       systemPrompt: this.requestSystemPrompt,
       verbose: this.config.verbose,
       effortLevel: this.config.effortLevel,
+      sessionId: this.config.sessionId,
+      promptCacheKey: this.config.sessionId,
+      maxTokens: this.getRequestOutputLimit(),
     })
   }
 
@@ -1101,12 +1112,13 @@ Skill 使用契约：
               data: { message: '上下文已自动压缩', success: true },
             })
           } catch (error) {
-            this.consecutiveCompactFailures++
+            this.consecutiveCompactFailures = isRetryableStreamError(error)
+              ? this.consecutiveCompactFailures + 1 : 3
             console.error('Auto-compact failed:', error)
             this.onAgentEventCallback?.({
               type: 'system_notification',
               subtype: 'compact_complete',
-              data: { message: '上下文压缩失败', success: false },
+              data: { message: `上下文压缩失败：${compactionErrorMessage(error)}`, success: false },
             })
           }
         }
@@ -1239,7 +1251,7 @@ Skill 使用契约：
                 this.onAgentEventCallback?.({
                   type: 'system_notification',
                   subtype: 'compact_complete',
-                  data: { message: '紧急压缩失败', success: false },
+                  data: { message: `紧急压缩失败：${compactionErrorMessage(compactError)}`, success: false },
                 })
                 throw compactError
               }
@@ -1984,36 +1996,25 @@ Skill 使用契约：
   /**
    * 构建发给 API 的消息副本。
    *
-   * this.config.messages 是会话的真实历史，必须保持完整（它会被 ChatService
-   * 写回 session 并持久化）。只有在估算 token 接近有效窗口时，才对副本做
-   * 有损的 microcompact，避免模型丢失刚获取的工具结果而重复调用。
+   * 已发送的快照随真实历史持久化；后续只追加变化，避免改写请求前缀。
    */
   private buildRequestMessages(
     toolDefinitions = this.tools.map(tool => tool.getDefinition())
   ): Message[] {
+    this.config.messages = appendRuntimeContext(this.config.messages, this.buildRuntimeContextMessages())
     return this.prepareRequestMessages(
-      [
-        ...this.buildRuntimeContextMessages(),
-        ...this.config.messages.filter(message => !isRuntimeContextMessage(message)),
-      ],
+      this.config.messages,
       toolDefinitions
     )
   }
 
   private prepareRequestMessages(
     history: Message[],
-    toolDefinitions: unknown[],
-    systemPrompt = this.requestSystemPrompt
+    _toolDefinitions: unknown[],
+    _systemPrompt = this.requestSystemPrompt
   ): Message[] {
-    const messages = stripVirtualizedImages(history)
-    const effectiveWindow = getEffectiveInputWindow(this.getConfiguredContextWindow())
-    const estimated = estimateRequestTokens(messages, systemPrompt, toolDefinitions)
-
-    if (!shouldMicrocompact(estimated, effectiveWindow)) {
-      return messages
-    }
-
-    return microcompact(messages, 5)
+    // 工具结果在入库时限量；历史只在已持久化的摘要边界替换，保持缓存前缀稳定。
+    return stripVirtualizedImages(history)
   }
 
   private assessRequestBudget(
@@ -2273,24 +2274,32 @@ Skill 使用契约：
         internal: true,
         timestamp: 0,
         content: [
-          `Current workspace: ${this.config.cwd}\nPermission mode: ${this.config.permissionMode || 'default'}\nModel: ${this.config.model}`,
+          `[最新运行时上下文，覆盖之前的同类状态。]\nCurrent workspace: ${this.config.cwd}\nPermission mode: ${this.config.permissionMode || 'default'}\nModel: ${this.config.model}`,
           ...supplied.map(message => message.content),
         ].join('\n\n'),
       },
     ]
-    if (this.config.taskManager?.listTasks().length) {
-      messages.push({
-        id: 'compact-task-recovery-current',
-        role: 'user',
-        internal: true,
-        timestamp: 0,
-        content:
-          '[当前实时任务状态，以此为准，不要从历史摘要推测状态。]\n' +
-          this.buildTaskReviewContext() +
-          '\nreviewing 需要检查工作区和验证结果，再调用 task_update completed 完成复核；已 passed 的任务无需重做。',
-      })
-    }
-    return messages
+    messages.push({
+      id: 'compact-task-recovery-current',
+      role: 'user',
+      internal: true,
+      timestamp: 0,
+      content:
+        '[当前实时任务状态，以此为准，不要从历史摘要推测状态。]\n' +
+        (this.config.taskManager?.listTasks().length ? this.buildTaskReviewContext() : '当前没有结构化任务。') +
+        '\nreviewing 需要检查工作区和验证结果，再调用 task_update completed 完成复核；已 passed 的任务无需重做。',
+    })
+    return messages.map(runtimeSnapshot)
+  }
+
+  private getToolResultArchiveDirectory(): string {
+    return getToolResultArchiveDirectory(this.config.cwd, this.config.sessionId, this.config.toolResultStorageRoot)
+  }
+
+  private getRequestOutputLimit(): number {
+    const window = this.getConfiguredContextWindow()
+    return Math.min(getModelMaxOutputTokens(this.config.model).default,
+      Math.max(1, window - getEffectiveInputWindow(window)))
   }
 
   private generateId(): string {
@@ -2318,12 +2327,22 @@ Skill 使用契约：
     const systemPrompt = this.buildSystemPrompt()
     const tools = this.tools.map(tool => tool.getDefinition())
     const summaryModel = this.config.provider.models.haiku || this.config.model
+    const summaryWindow = Math.min(this.getConfiguredContextWindow(), getContextWindowForModel(summaryModel))
+    const digest = conversationDigest([
+      ...this.buildRuntimeContextMessages(),
+      ...originalMessages.filter(message => !isRuntimeContextMessage(message)),
+    ])
+    if (trigger !== 'manual' && this.lastCompactionFailure?.digest === digest) {
+      throw this.lastCompactionFailure.error
+    }
     const summaryApiClient = createApiClient({
       provider: this.config.provider,
       model: summaryModel,
-      systemPrompt,
+      systemPrompt: COMPACTION_SYSTEM_PROMPT,
       effortLevel: 'low',
-      maxTokens: 6_000,
+      maxTokens: Math.min(12_000, summaryWindow - getEffectiveInputWindow(summaryWindow)),
+      sessionId: this.config.sessionId,
+      promptCacheKey: this.config.sessionId ? `${this.config.sessionId}:compact` : undefined,
     })
     const nextApiClient = createApiClient({
       provider: this.config.provider,
@@ -2331,6 +2350,9 @@ Skill 使用契约：
       systemPrompt,
       verbose: this.config.verbose,
       effortLevel: this.config.effortLevel,
+      sessionId: this.config.sessionId,
+      promptCacheKey: this.config.sessionId,
+      maxTokens: this.getRequestOutputLimit(),
     })
     const record = await compactWithBudget({
       messages: originalMessages,
@@ -2343,6 +2365,8 @@ Skill 使用契约：
       tools,
       retainTokens: this.config.compactRetainTokens,
       protectedUserTokens: this.config.compactUserMessageTokens,
+      prepareMessages: messages => archiveToolResults(messages, this.config.cwd, this.getToolResultArchiveDirectory()),
+      summaryContextWindow: summaryWindow,
       buildRuntimeMessages: () => this.buildRuntimeContextMessages(),
       estimateRequest: messages =>
         this.contextBudget.estimateTokens({
@@ -2351,6 +2375,11 @@ Skill 使用契约：
           tools,
         }),
       signal,
+    }).catch(error => {
+      if (!signal?.aborted && !isRetryableStreamError(error)) {
+        this.lastCompactionFailure = { digest, error }
+      }
+      throw error
     })
     signal?.throwIfAborted()
     if (this.config.messages !== originalMessages)
@@ -2361,8 +2390,13 @@ Skill 使用契约：
     this.apiClient = nextApiClient
     this.contextBudget.markCompacted()
     this.toolOrchestrator?.resetDedup()
+    this.lastCompactionFailure = undefined
     return record
   }
+}
+
+function compactionErrorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 400)
 }
 
 function isContextWindowError(error: unknown): boolean {

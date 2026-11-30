@@ -24,6 +24,8 @@ export interface ApiClientConfig {
   verbose?: boolean
   /** 推理程度，用于决定 thinking 参数 */
   effortLevel?: EffortLevel
+  sessionId?: string
+  promptCacheKey?: string
 }
 
 export type StreamCallback = (delta: string, type: 'start' | 'delta' | 'end' | 'thinking') => void
@@ -57,7 +59,7 @@ export interface ApiClientResponse {
 export interface ApiClientOptions {
   signal?: AbortSignal
   /** 强制模型返回工具调用；计划模式在审批前使用。 */
-  toolChoice?: 'required'
+  toolChoice?: 'required' | 'none'
   /** 原生生图事件回调（目前仅 OpenAI Responses 路径产生） */
   onImageEvent?: ImageStreamCallback
 }
@@ -130,7 +132,7 @@ const STREAM_RETRY_BASE_DELAY = 1000
  * 可重试：网络类错误（连接被断、超时、DNS）、以及上游 429 / 5xx。
  * 不可重试：用户主动取消（AbortSignal）、鉴权失败（401/403）、参数错误（4xx）。
  */
-function isRetryableStreamError(error: unknown): boolean {
+export function isRetryableStreamError(error: unknown): boolean {
   if (!error) return false
 
   // 用户取消：不重试
@@ -243,11 +245,38 @@ export function buildUrl(provider: Provider, endpoint: string): string {
   return `${baseUrl}/${normalizedEndpoint}`
 }
 
-export function buildOpenAIHeaders(provider: Provider): Record<string, string> {
+export function buildOpenAIHeaders(provider: Provider, sessionId?: string): Record<string, string> {
   return {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${provider.apiKey}`,
+    ...(sessionId ? { session_id: sessionId } : {}),
   }
+}
+
+const unsupportedPromptCacheEndpoints = new Set<string>()
+
+/** 中转明确拒绝可选缓存字段时仅降级一次；不对其他错误自动重放请求。 */
+export async function fetchOpenAIRequest(
+  config: ApiClientConfig, endpoint: string, body: Record<string, unknown>, signal?: AbortSignal
+): Promise<Response> {
+  const url = buildUrl(config.provider, endpoint)
+  const useCacheKey = Boolean(config.promptCacheKey && !unsupportedPromptCacheEndpoints.has(url))
+  const requestBody = { ...body, ...(useCacheKey ? { prompt_cache_key: config.promptCacheKey } : {}) }
+  const send = () => fetch(url, {
+    method: 'POST', headers: buildOpenAIHeaders(config.provider, config.sessionId),
+    body: JSON.stringify(requestBody), signal,
+  })
+  let response = await send()
+  if (useCacheKey && (response.status === 400 || response.status === 422)) {
+    const detail = await response.clone().text()
+    if (/prompt_cache_key/i.test(detail) &&
+        /unsupported|unknown|unrecognized|not permitted|extra|不支持/i.test(detail)) {
+      unsupportedPromptCacheEndpoints.add(url)
+      delete requestBody.prompt_cache_key
+      response = await send()
+    }
+  }
+  return response
 }
 
 export async function createFetchError(response: Response): Promise<Error> {

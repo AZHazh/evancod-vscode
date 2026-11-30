@@ -111,16 +111,21 @@ export class AnthropicClient implements ApiClient {
       throwIfAborted(options?.signal)
 
       // 计算 thinking 参数（结合用户 effortLevel 与模型能力）
-      const thinking = resolveThinkingParam({
+      let thinking = resolveThinkingParam({
         provider: this.config.provider,
         model: this.config.model,
         effortLevel: this.config.effortLevel,
       })
 
+      const maxTokens = this.config.maxTokens ?? resolveMaxTokens(this.config.model, thinking)
+      if (thinking?.type === 'enabled') {
+        const budget = Math.min(thinking.budget_tokens, maxTokens - 1)
+        thinking = budget >= 1024 ? { type: 'enabled', budget_tokens: budget } : undefined
+      }
       const convertedMessages = convertAnthropicMessages(messages)
       const requestParams: any = {
         model: this.config.model,
-        max_tokens: this.config.maxTokens ?? resolveMaxTokens(this.config.model, thinking),
+        max_tokens: maxTokens,
         // 启用 thinking 时 temperature 必须为 1
         temperature: thinking && thinking.type !== 'disabled' ? 1 : this.config.temperature || 1,
         messages: convertedMessages,
@@ -147,6 +152,7 @@ export class AnthropicClient implements ApiClient {
         if (options?.toolChoice === 'required' && !thinkingEnabled) {
           requestParams.tool_choice = { type: 'any' }
         }
+        if (options?.toolChoice === 'none') requestParams.tool_choice = { type: 'none' }
       }
       // 将取消信号传入 SDK；仅在迭代事件后检查 signal 无法中断“等待下一帧”的请求。
       const stream = this.client.messages.stream(requestParams, { signal: options?.signal })

@@ -8,11 +8,12 @@ import {
 } from '../context/ContextBudgetManager'
 import {
   buildRollingCompactionInput,
+  buildStructuredCompactionMessages,
+  COMPACTION_SYSTEM_PROMPT,
   COMPACT_PROMPT_VERSION,
   compactConversation,
   isCompactSummaryMessage,
 } from './compact'
-import { microcompact } from './microcompact'
 
 const RETAIN_RATIO = 0.16
 const PROTECTED_USER_RATIO = 0.1
@@ -32,10 +33,12 @@ export interface BudgetCompactionOptions {
   buildRuntimeMessages?: () => Message[]
   estimateRequest?: (messages: Message[]) => number
   signal?: AbortSignal
+  prepareMessages?: (messages: Message[]) => Promise<Message[]>
+  summaryContextWindow?: number
 }
 
 export function isRuntimeContextMessage(message: Message): boolean {
-  return message.id === 'runtime-context' || /^compact-task-(state|recovery)-/.test(message.id)
+  return Boolean(message.runtimeContext) || message.id === 'runtime-context' || /^compact-task-(state|recovery)-/.test(message.id)
 }
 
 export function conversationDigest(messages: Message[]): string {
@@ -104,6 +107,67 @@ export function selectRetainedMessages(
   }
 }
 
+/** 摘要输入独立计费；分段时保持完整工具组，并把上一段摘要带入下一段。 */
+async function summarizeInChunks(messages: Message[], options: BudgetCompactionOptions): Promise<Message> {
+  const window = options.summaryContextWindow ?? Math.min(options.contextWindow, 200_000)
+  const inputLimit = getEffectiveInputWindow(window)
+  const price = (history: Message[]) => estimateRequestTokens(
+    buildStructuredCompactionMessages(history), COMPACTION_SYSTEM_PROMPT, options.tools
+  )
+  const fixedTokens = price([])
+  // 预留上一段摘要及摘要请求开销，正常短会话只调用一次。
+  const chunkLimit = inputLimit - fixedTokens - Math.min(16_000, Math.floor(inputLimit * 0.25))
+  if (chunkLimit <= 0) throw new Error('摘要输入预算不足，系统指令或工具定义过大；original history retained')
+  const history = buildStructuredCompactionMessages(messages).slice(0, -1)
+  const groups: Message[][] = []
+  for (const group of messageGroups(history)) {
+    if (estimateMessagesTokens(group) <= chunkLimit) {
+      groups.push(group)
+      continue
+    }
+    const message = group[0]
+    if (group.length !== 1 || message.toolCalls?.length || message.role === 'tool') {
+      throw new Error('完整工具组超过摘要输入预算，请减小工具参数或结果；original history retained')
+    }
+    const text = message.contentBlocks?.length
+      ? message.contentBlocks.map(block => block.text || '').join('\n') : message.content
+    let offset = 0
+    while (offset < text.length) {
+      let size = Math.min(text.length - offset, Math.max(1, Math.floor(chunkLimit / 1.2)))
+      let part: Message
+      for (;;) {
+        part = { ...message, id: `${message.id}-part-${offset}`,
+          content: text.slice(offset, offset + size), contentBlocks: undefined, attachments: undefined }
+        if (estimateMessagesTokens([part]) <= chunkLimit) break
+        if (size === 1) throw new Error('摘要输入预算不足；original history retained')
+        size = Math.max(1, Math.floor(size / 2))
+      }
+      groups.push([part])
+      offset += size
+    }
+  }
+  let carry: Message | undefined
+  let pending: Message[] = []
+  let requests = 0
+  const summarize = async () => {
+    options.signal?.throwIfAborted()
+    const input = [...(carry ? [carry] : []), ...pending]
+    if (price(input) > inputLimit) throw new Error('摘要输入超过独立预算；original history retained')
+    if (++requests > 64) throw new Error('摘要分段数量超过上限；original history retained')
+    carry = (await compactConversation(input, options.apiClient, options.model, options)).summaryMessage
+    pending = []
+    if (estimateMessagesTokens([carry]) > Math.min(16_000, Math.floor(inputLimit * 0.25))) {
+      throw new Error('摘要输出超过预算，请使用能生成精简摘要的模型；original history retained')
+    }
+  }
+  for (const group of groups) {
+    if (pending.length && estimateMessagesTokens([...pending, ...group]) > chunkLimit) await summarize()
+    pending.push(...group)
+  }
+  if (pending.length || !carry) await summarize()
+  return carry!
+}
+
 /** Prepare a checkpoint without mutating live history; callers commit it after persistence. */
 export async function compactWithBudget(options: BudgetCompactionOptions): Promise<CompactionRecord> {
   const source = structuredClone(options.messages.filter(message => !isRuntimeContextMessage(message)))
@@ -118,20 +182,34 @@ export async function compactWithBudget(options: BudgetCompactionOptions): Promi
   const estimate = options.estimateRequest || ((messages: Message[]) =>
     estimateRequestTokens(messages, options.systemPrompt, options.tools))
   const beforeTokens = estimate([...runtime(), ...source])
-  const summaryInput = [...runtime(), ...microcompact(buildRollingCompactionInput(source), 5)]
-  const { summaryMessage } = await compactConversation(
-    summaryInput, options.apiClient, options.model, options
-  )
+  options.signal?.throwIfAborted()
+  const prepared = options.prepareMessages ? await options.prepareMessages(source) : source
+  options.signal?.throwIfAborted()
+  const minimum = selectRetainedMessages(prepared, 0, protectedUserTokens)
+  const minimumTokens = estimate([...runtime(), ...minimum.messages])
+  if (minimumTokens >= target) {
+    throw new Error(`必须保留的用户约束或最近工具组超过压缩目标 (${minimumTokens}, target ${target}); original history retained`)
+  }
+  // 先确定原文保留范围，只总结较早内容；摘要膨胀时仍允许继续缩小保留尾部。
+  let retained = selectRetainedMessages(prepared, retainTokens, protectedUserTokens)
+  while (estimate([...runtime(), ...retained.messages]) > target * 0.8 && retainTokens > 0) {
+    retainTokens = Math.floor(retainTokens / 2)
+    retained = selectRetainedMessages(prepared, retainTokens, protectedUserTokens)
+  }
+  // 总结所有可能因后续预算收紧而被移出的内容，避免丢失证据。
+  const minimumIds = new Set(minimum.messages.map(message => message.id))
+  const older = buildRollingCompactionInput(prepared).filter(message =>
+    !minimumIds.has(message.id) || message.role === 'user')
+  const summaryMessage = await summarizeInChunks(older.length ? older : prepared, options)
   options.signal?.throwIfAborted()
   const currentSource = options.messages.filter(message => !isRuntimeContextMessage(message))
   if (conversationDigest(currentSource) !== sourceDigest) {
     throw new Error('Conversation changed during compaction; checkpoint was not applied')
   }
-  let retained = selectRetainedMessages(source, retainTokens, protectedUserTokens)
   let replacement: Message[] = []
   let afterTokens = Infinity
   for (;;) {
-    retained = selectRetainedMessages(source, retainTokens, protectedUserTokens)
+    retained = selectRetainedMessages(prepared, retainTokens, protectedUserTokens)
     replacement = [...runtime(), summaryMessage, ...retained.messages]
     afterTokens = estimate(replacement)
     if (afterTokens <= target || retainTokens === 0) break

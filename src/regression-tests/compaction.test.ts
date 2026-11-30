@@ -14,6 +14,9 @@ import type { CompactionRecord, Message, Session } from '../types'
 import type { SessionPersistenceService } from '../services/persistence/SessionPersistenceService'
 import { ContextBudgetManager, getEffectiveInputWindow } from '../services/context/ContextBudgetManager'
 import { prepareSessionForWebview } from '../services/persistence/sessionSerialization'
+import { archiveToolResults } from '../core/tools/execution/toolResultContext'
+import { estimateRequestTokens } from '../services/context/ContextBudgetManager'
+import { COMPACTION_SYSTEM_PROMPT } from '../services/compact/compact'
 
 function message(id: string, role: Message['role'], content: string): Message {
   return { id, role, content, timestamp: 1 }
@@ -52,13 +55,14 @@ describe('budgeted compaction', () => {
     const original = structuredClone(source)
     const tools = [{ name: 'read_file', input_schema: { type: 'object' } }]
     const client: Pick<ApiClient, 'sendMessageStream'> = {
-      sendMessageStream: async (messages, _stream, schemas) => {
+      sendMessageStream: async (messages, _stream, schemas, requestOptions) => {
         assert.equal(messages[1].role, 'assistant')
         assert.deepEqual(messages[1].toolCalls?.[0].input, { path: 'src/auth.ts' })
         assert.equal(messages[2].role, 'tool')
         assert.equal(messages[2].toolCallId, 'a')
         assert.equal(messages[3].toolCallId, 'b')
         assert.deepEqual(schemas, tools)
+        assert.equal(requestOptions?.toolChoice, 'none')
         assert.doesNotMatch(JSON.stringify(messages), /original-pixels/)
         assert.match(messages.at(-1)!.content, /Do not continue the task or call tools/)
         return { content: 'The login source was inspected; verification failed.' }
@@ -139,6 +143,71 @@ describe('budgeted compaction', () => {
     const before = structuredClone(config.messages)
     await assert.rejects(compactWithBudget(config), /original history retained/)
     assert.deepEqual(config.messages, before)
+  })
+
+  it('archives a million-character latest tool group before retaining it', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'evancod-million-'))
+    try {
+      const exchange = toolExchange()
+      exchange[2].content = `Error: verification failed\n${'const x = 1;\n'.repeat(80_000)}`
+      exchange[2].contentBlocks = [{ type: 'text', text: exchange[2].content }]
+      const config = options({ messages: [message('goal', 'user', '修复并验证，保持数据库结构不变。'), ...exchange],
+        contextWindow: 600_000,
+        prepareMessages: messages => archiveToolResults(messages, directory, directory),
+      })
+      const original = structuredClone(config.messages)
+      const record = await compactWithBudget(config)
+      assert.ok(record.afterTokens < 312_400)
+      assert.deepEqual(config.messages, original)
+      assert.deepEqual(record.sourceMessages, original)
+      const retained = record.replacementMessages.find(message => message.id === 'result-b')!
+      assert.match(retained.content, /archive_id:/)
+      assert.match(retained.content, /Error: verification failed/)
+      assert.equal(retained.contentBlocks?.[0].text, retained.content)
+      assert.ok(retained.content.length < 11_000)
+      assert.equal(record.replacementMessages.find(message => message.id === 'calls')!.toolCalls?.length, 2)
+      const archives = await fs.readdir(directory)
+      assert.equal(await fs.readFile(path.join(directory, archives[0]), 'utf8'), exchange[2].content)
+    } finally { await fs.rm(directory, { recursive: true, force: true }) }
+  })
+
+  it('preflights impossible retention without requesting a summary', async () => {
+    let calls = 0
+    const config = options({ messages: [message('huge-goal', 'user', '原始约束'.repeat(50_000))],
+      apiClient: { sendMessageStream: async () => { calls++; return { content: 'summary' } } },
+    })
+    await assert.rejects(compactWithBudget(config), /必须保留/)
+    assert.equal(calls, 0)
+  })
+
+  it('retries an output-limited summary once with a shorter checkpoint request', async () => {
+    const inputs: Message[][] = []
+    const source = [message('goal', 'user', 'Keep the original constraints')]
+    await compactConversation(source, { sendMessageStream: async (messages, _stream, _tools, requestOptions) => {
+      inputs.push(messages)
+      assert.equal(requestOptions?.toolChoice, 'none')
+      return inputs.length === 1 ? { content: 'partial', stopReason: 'max_tokens' } : { content: 'complete' }
+    } }, 'test')
+    assert.equal(inputs.length, 2)
+    assert.match(inputs[1].at(-1)!.content, /below 2000 tokens/)
+    assert.equal(source[0].content, 'Keep the original constraints')
+  })
+
+  it('chunks oversized summary inputs while carrying constraints and staying within budget', async () => {
+    const inputs: Message[][] = []
+    const config = options({
+      summaryContextWindow: 50_000,
+      messages: [message('old', 'assistant', '更早的证据。'.repeat(60_000)), message('goal', 'user', '继续验证，不修改数据库')],
+      apiClient: { sendMessageStream: async messages => {
+        inputs.push(messages)
+        assert.ok(estimateRequestTokens(messages, COMPACTION_SYSTEM_PROMPT, []) <= getEffectiveInputWindow(50_000))
+        if (inputs.length > 1) assert.match(messages[0].content, /carried constraint/)
+        return { content: 'carried constraint: preserve database schema; verification pending' }
+      } },
+    })
+    const record = await compactWithBudget(config)
+    assert.ok(inputs.length > 1)
+    assert.equal(record.replacementMessages.at(-1)?.content, '继续验证，不修改数据库')
   })
 
   it('honors cancellation and rejects history changes during summarization', async () => {

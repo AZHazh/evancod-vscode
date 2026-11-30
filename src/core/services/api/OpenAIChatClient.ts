@@ -3,8 +3,7 @@ import { getModelMaxOutputTokens } from '../../../utils/model/modelTokens'
 import { resolveOpenAIReasoningEffort } from '../../../utils/thinking'
 import { sanitizeToolMessageSequence } from './toolMessageSanitizer'
 import {
-  buildOpenAIHeaders,
-  buildUrl,
+  fetchOpenAIRequest,
   createFetchError,
   isOutputLimitStopReason,
   normalizeOpenAIUsage,
@@ -84,7 +83,7 @@ export class OpenAIChatClient implements ApiClient {
           parameters: tool.input_schema,
         },
       }))
-      if (options?.toolChoice === 'required') body.tool_choice = 'required'
+      if (options?.toolChoice) body.tool_choice = options.toolChoice
     }
 
     const attempt = async (): Promise<ApiClientResponse> => {
@@ -225,12 +224,7 @@ export class OpenAIChatClient implements ApiClient {
   }
 
   private async fetchJson(endpoint: string, body: any, signal?: AbortSignal): Promise<any> {
-    const response = await fetch(buildUrl(this.config.provider, endpoint), {
-      method: 'POST',
-      headers: buildOpenAIHeaders(this.config.provider),
-      body: JSON.stringify(body),
-      signal,
-    })
+    const response = await fetchOpenAIRequest(this.config, endpoint, body, signal)
 
     if (!response.ok) {
       throw await createFetchError(response)
@@ -240,12 +234,7 @@ export class OpenAIChatClient implements ApiClient {
   }
 
   private async fetchStream(endpoint: string, body: any, signal?: AbortSignal): Promise<Response> {
-    const response = await fetch(buildUrl(this.config.provider, endpoint), {
-      method: 'POST',
-      headers: buildOpenAIHeaders(this.config.provider),
-      body: JSON.stringify(body),
-      signal,
-    })
+    const response = await fetchOpenAIRequest(this.config, endpoint, body, signal)
 
     if (!response.ok) {
       throw await createFetchError(response)

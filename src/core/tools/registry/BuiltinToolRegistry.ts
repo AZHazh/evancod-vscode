@@ -29,6 +29,8 @@ import {
 import type { Tool } from '../base/Tool'
 import { ToolRegistry, type ToolCapability, type ToolContext } from './ToolRegistry'
 import type { PlanModeManager } from '../../../services/plan/PlanModeManager'
+import { ReadToolResultTool } from '../execution/ReadToolResultTool'
+import { getToolResultArchiveDirectory } from '../execution/toolResultContext'
 
 interface BuiltinToolOptions {
   name: string
@@ -66,6 +68,15 @@ function registerBuiltin(registry: ToolRegistry, options: BuiltinToolOptions): v
 
 export function createBuiltinToolRegistry(): ToolRegistry {
   const registry = new ToolRegistry()
+
+  registerBuiltin(registry, {
+    name: 'read_tool_result',
+    description: '分段读取本会话已归档的工具结果。',
+    category: 'file',
+    capabilities: ['read'],
+    create: context => new ReadToolResultTool(context.toolResultArchiveDirectory ||
+      getToolResultArchiveDirectory(context.cwd, context.sessionId)),
+  })
 
   registerBuiltin(registry, {
     name: 'read_file',

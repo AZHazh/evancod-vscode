@@ -1743,6 +1743,7 @@ export class ChatService {
     const engine = new QueryEngine({
       sessionId: session.id,
       cwd: session.workDir,
+      toolResultStorageRoot: this.context.globalStorageUri.fsPath,
       provider,
       model: this.getCurrentModel(),
       effortLevel: this.effortLevel,
@@ -1764,7 +1765,7 @@ export class ChatService {
       isDevelopment: this.context.extensionMode === vscode.ExtensionMode.Development,
       compactRetainTokens: config.get<number>('compactRetainTokens') || undefined,
       compactUserMessageTokens: config.get<number>('compactUserMessageTokens') || undefined,
-      buildRuntimeContext: () => this.buildRuntimeMessages(session).filter(message => message.id === 'runtime-context'),
+      buildRuntimeContext: () => this.buildRuntimeMessages(session).filter(message => message.id === 'runtime-context' && !message.runtimeContext),
       onCompaction: record => this.persistCompaction(session, record),
       maxExecutionSegments,
     })
@@ -2409,9 +2410,9 @@ export class ChatService {
   }
 
   private buildRuntimeMessages(session: Session): Message[] {
-    const messages = session.messages.filter(message => message.id !== 'runtime-context')
+    const messages = session.messages.filter(message => message.id !== 'runtime-context' || message.runtimeContext)
 
-    // 如果有压缩摘要或记忆，作为 user 消息注入到最前面
+    // 当前上下文交给引擎追加并持久化，避免每轮改写历史前缀。
     const contextParts: string[] = []
 
     if (session.compactSummary) {
@@ -2431,7 +2432,7 @@ export class ChatService {
     if (activeContracts?.length) contextParts.push(...activeContracts)
 
     if (contextParts.length > 0) {
-      messages.unshift({
+      messages.push({
         id: 'runtime-context',
         role: 'user', // 改为 user，确保不会被 API 客户端过滤
         internal: true,

@@ -13,6 +13,7 @@ export type ToolSource = 'builtin' | 'mcp' | 'plugin'
 
 export interface ToolContext {
   sessionId?: string
+  toolResultArchiveDirectory?: string
   cwd: string
   provider: Provider
   model: string

@@ -4,6 +4,8 @@ import { describe, it, mock } from 'node:test'
 import type { ChatService } from '../services/chat/ChatService'
 import type { SessionPersistenceService } from '../services/persistence/SessionPersistenceService'
 import type { Session } from '../types'
+import type { QueryEngine } from '../core/engine/QueryEngine'
+import { OpenAIResponsesClient } from '../core/services/api/OpenAIResponsesClient'
 import type { AgentServerEvent } from '../types/messages'
 import { prepareSessionForPersistence } from '../services/persistence/sessionSerialization'
 
@@ -17,9 +19,11 @@ const mockedLoad = mock.method(loader, '_load', function (
 })
 let ChatServiceConstructor: typeof ChatService
 let SessionPersistenceConstructor: typeof SessionPersistenceService
+let QueryEngineConstructor: typeof QueryEngine
 try {
   ChatServiceConstructor = requireModule('../services/chat/ChatService').ChatService
   SessionPersistenceConstructor = requireModule('../services/persistence/SessionPersistenceService').SessionPersistenceService
+  QueryEngineConstructor = requireModule('../core/engine/QueryEngine').QueryEngine
 } finally {
   mockedLoad.mock.restore()
 }
@@ -43,6 +47,52 @@ function fixture() {
 }
 
 describe('provider independent conversation lifecycle', () => {
+  it('preserves serialized Responses prefixes across engine recreation and task changes', async () => {
+    const { service, session } = fixture()
+    session.workDir = '/workspace'
+    session.messages = [
+      { id: 'goal', role: 'user', content: 'initial request', timestamp: 1 },
+      { id: 'history', role: 'assistant', content: 'historical code\n'.repeat(12_000), timestamp: 2 },
+    ]
+    let memory = 'first memory'
+    let state = 'pending'
+    service.buildMemoryContext = () => memory
+    const createEngine = () => Object.assign(Object.create(QueryEngineConstructor.prototype), {
+      tools: [], requestSystemPrompt: 'fixed coding instructions',
+      buildTaskReviewContext: () => state,
+      config: { cwd: session.workDir, model: 'test-model',
+        messages: service.buildRuntimeMessages(session), taskManager: { listTasks: () => [{ id: 'task' }] },
+        buildRuntimeContext: () => service.buildRuntimeMessages(session).filter((message: any) =>
+          message.id === 'runtime-context' && !message.runtimeContext),
+      },
+    })
+    const requests: any[] = []
+    const fetchMock = mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+      requests.push(JSON.parse(init!.body as string))
+      return new Response(`data: ${JSON.stringify({ type: 'response.completed', response: { output: [] } })}\n\n`,
+        { headers: { 'content-type': 'text/event-stream' } })
+    })
+    try {
+      const client = new OpenAIResponsesClient({ provider: { baseUrl: 'https://prefix-test.invalid', apiKey: 'test' } as any,
+        model: 'test-model', systemPrompt: 'fixed coding instructions', promptCacheKey: session.id })
+      let engine = createEngine()
+      await client.sendMessageStream(engine.buildRequestMessages(), () => {})
+      state = 'in_progress'
+      await client.sendMessageStream(engine.buildRequestMessages(), () => {})
+      assert.deepEqual(requests[1].input.slice(0, requests[0].input.length), requests[0].input)
+      session.messages = JSON.parse(JSON.stringify(engine.config.messages))
+      memory = 'new memory for next request'
+      session.messages.push({ id: 'next', role: 'user', content: 'new request', timestamp: 3 })
+      engine = createEngine()
+      await client.sendMessageStream(engine.buildRequestMessages(), () => {})
+      assert.deepEqual(requests[2].input.slice(0, requests[1].input.length), requests[1].input)
+      session.messages = JSON.parse(JSON.stringify(engine.config.messages))
+      engine = createEngine()
+      await client.sendMessageStream(engine.buildRequestMessages(), () => {})
+      assert.deepEqual(requests[3], requests[2])
+    } finally { fetchMock.mock.restore() }
+  })
+
   it('detects finalization even when content, ID and timestamp stay the same', () => {
     const persistence = Object.create(SessionPersistenceConstructor.prototype)
     const session = { messages: [], transcript: [{ id: 'stable', type: 'assistant_text',
