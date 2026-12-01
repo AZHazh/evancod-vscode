@@ -13,8 +13,42 @@ import { ContextBudgetManager } from '../services/context/ContextBudgetManager'
 import type { AgentTranscriptBlock, CompletionEvidence, Session, TaskItem, ToolCall } from '../types'
 import type { TaskManager } from '../services/task/TaskManager'
 import type { QueryEngine } from '../core/engine/QueryEngine'
+import type { TaskStore } from '../tasks/TaskStore'
 
-// TaskStore 依赖 VS Code；单元测试注入内存存储，不访问编辑器或磁盘。
+// 用内存文件系统运行真实 TaskStore，不访问编辑器或磁盘。
+const taskFiles = new Map<string, Uint8Array>()
+const vscodeMock = {
+  Uri: {
+    joinPath: (base: { path: string }, ...parts: string[]) => ({
+      path: [base.path, ...parts].join('/'),
+    }),
+  },
+  FileType: { File: 1 },
+  workspace: {
+    fs: {
+      createDirectory: async () => undefined,
+      readFile: async (uri: { path: string }) => {
+        const bytes = taskFiles.get(uri.path)
+        if (!bytes) throw new Error(`File not found: ${uri.path}`)
+        return bytes
+      },
+      writeFile: async (uri: { path: string }, bytes: Uint8Array) => {
+        taskFiles.set(uri.path, bytes.slice())
+      },
+      rename: async (from: { path: string }, to: { path: string }) => {
+        const bytes = taskFiles.get(from.path)
+        if (!bytes) throw new Error(`File not found: ${from.path}`)
+        taskFiles.set(to.path, bytes)
+        taskFiles.delete(from.path)
+      },
+      readDirectory: async (uri: { path: string }) => Array.from(taskFiles.keys())
+        .filter(name => name.startsWith(`${uri.path}/`))
+        .map(name => [name.slice(uri.path.length + 1), 1]),
+      delete: async (uri: { path: string }) => { taskFiles.delete(uri.path) },
+    },
+  },
+}
+
 const moduleLoader = Module as unknown as { _load: (id: string, ...args: unknown[]) => unknown }
 const originalLoad = moduleLoader._load
 const requireModule = Module.createRequire(__filename)
@@ -23,13 +57,15 @@ const mockedLoad = mock.method(moduleLoader, '_load', function (
   id: string,
   ...args: unknown[]
 ) {
-  return id === 'vscode' ? {} : originalLoad.call(this, id, ...args)
+  return id === 'vscode' ? vscodeMock : originalLoad.call(this, id, ...args)
 })
 let TaskManagerConstructor: typeof TaskManager
 let QueryEngineConstructor: typeof QueryEngine
+let TaskStoreConstructor: typeof TaskStore
 try {
   TaskManagerConstructor = requireModule('../services/task/TaskManager').TaskManager
   QueryEngineConstructor = requireModule('../core/engine/QueryEngine').QueryEngine
+  TaskStoreConstructor = requireModule('../tasks/TaskStore').TaskStore
 } finally {
   mockedLoad.mock.restore()
 }
@@ -37,6 +73,7 @@ try {
 const managers: TaskManager[] = []
 afterEach(async () => {
   await Promise.all(managers.splice(0).map(manager => manager.dispose()))
+  taskFiles.clear()
 })
 
 function createManager(storedTasks: TaskItem[] = []) {
@@ -83,6 +120,102 @@ async function createRunningTask(manager: TaskManager) {
   await manager.updateTask(task.id, { status: 'in_progress' })
   return task
 }
+
+describe('task identity across sessions', () => {
+  const context = {
+    globalStorageUri: { path: '/task-identity-test' },
+    workspaceState: { update: async () => undefined },
+  } as any
+
+  function persistentManager() {
+    const manager = new TaskManagerConstructor(context)
+    managers.push(manager)
+    return manager
+  }
+
+  it('keeps generated IDs unique across sessions, stores and concurrent creation', async () => {
+    const first = new TaskStoreConstructor(context, 'first')
+    const second = new TaskStoreConstructor(context, 'second')
+    const [firstId, secondId, thirdId] = await Promise.all([
+      first.nextTaskId(), second.nextTaskId(), first.nextTaskId(),
+    ])
+    assert.match(firstId, /^task-1-[0-9a-f-]{36}$/)
+    assert.match(secondId, /^task-1-[0-9a-f-]{36}$/)
+    assert.match(thirdId, /^task-2-[0-9a-f-]{36}$/)
+
+    // 即使两个窗口持有同一会话的独立存储实例，也不能只靠会话序号唯一。
+    const reopened = new TaskStoreConstructor(context, 'first')
+    const nextIds = await Promise.all([first.nextTaskId(), reopened.nextTaskId()])
+    const allIds = [firstId, secondId, thirdId, ...nextIds]
+    assert.equal(new Set(allIds).size, allIds.length)
+  })
+
+  it('keeps both sessions in the shared Map after create, switch, save and reload', async () => {
+    const manager = persistentManager()
+    const first = await manager.runInSession('first', () =>
+      manager.createTask({ subject: 'A', description: 'first session' }))
+    const second = await manager.runInSession('second', () =>
+      manager.createTask({ subject: 'B', description: 'second session' }))
+    assert.notEqual(first.id, second.id)
+    await manager.dispose()
+
+    const restored = persistentManager()
+    for (const service of [manager, restored]) {
+      for (const [sessionId, task] of [['first', first], ['second', second]] as const) {
+        service.setCurrentSession(sessionId)
+        await service.load()
+        assert.deepEqual(service.listTasks().map(item => item.id), [task.id])
+        assert.equal(service.getTask(task.id)?.subject, task.subject)
+        assert.equal(service.getTask(task === first ? second.id : first.id), undefined)
+      }
+      service.setCurrentSession('first')
+      assert.equal(service.listTasks()[0]?.id, first.id)
+    }
+  })
+
+  it('preserves legacy dependencies and tool IDs across sessions and reloads', async () => {
+    for (const sessionId of ['first', 'second']) {
+      const store = new TaskStoreConstructor(context, sessionId)
+      await store.saveTasks([1, 2, 3].map(index => ({
+        id: `task-${index}`, sessionId, subject: `${sessionId}-${index}`, description: '',
+        status: 'pending', blocks: index === 1 ? ['task-2'] : [],
+        blockedBy: index === 2 ? ['task-1'] : [],
+        createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+      })))
+    }
+
+    const manager = persistentManager()
+    for (const sessionId of ['first', 'second']) {
+      manager.setCurrentSession(sessionId)
+      await manager.load()
+      assert.equal(manager.getTask('task-1')?.subject, `${sessionId}-1`)
+      assert.deepEqual(manager.getTask('task-1')?.blocks, [`task-2-${sessionId}`])
+      assert.deepEqual(manager.getTask('task-2')?.blockedBy, [`task-1-${sessionId}`])
+      await manager.updateTask('task-1', { addBlocks: ['task-3'] })
+      await manager.updateTask('task-3', { addBlockedBy: ['task-2'] })
+      const created = await manager.createTask({
+        subject: '新任务', description: '', blockedBy: ['task-1'],
+      })
+      assert.deepEqual(created.blockedBy, [`task-1-${sessionId}`])
+      assert.ok(manager.getTask('task-1')?.blocks.includes(created.id))
+    }
+    await manager.dispose()
+
+    const restored = persistentManager()
+    for (const sessionId of ['first', 'second']) {
+      restored.setCurrentSession(sessionId)
+      await restored.load()
+      assert.equal(restored.listTasks().length, 4)
+      assert.equal(restored.getTask('task-1')?.subject, `${sessionId}-1`)
+      assert.deepEqual(restored.getTask('task-3')?.blockedBy,
+        [`task-1-${sessionId}`, `task-2-${sessionId}`])
+      await restored.deleteTask('task-1')
+      assert.equal(restored.getTask('task-1'), undefined)
+      assert.deepEqual(restored.getTask('task-2')?.blockedBy, [])
+      assert.deepEqual(restored.getTask('task-3')?.blockedBy, [`task-2-${sessionId}`])
+    }
+  })
+})
 
 describe('task completion review', () => {
   it('passes a review with stored evidence and keeps repeated completion idempotent', async () => {

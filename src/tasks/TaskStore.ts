@@ -1,4 +1,5 @@
 import * as vscode from 'vscode'
+import { randomUUID } from 'node:crypto'
 import type { TaskItem } from '../types'
 
 export class TaskStore {
@@ -35,7 +36,8 @@ export class TaskStore {
   async nextTaskId(): Promise<string> {
     const next = this.highWatermarkQueue.then(() => this.incrementHighWatermark())
     this.highWatermarkQueue = next.catch(() => 0)
-    return `task-${await next}`
+    // 序号用于面板展示，UUID 防止不同会话或窗口的同序号任务互相覆盖。
+    return `task-${await next}-${randomUUID()}`
   }
 
   async saveTask(task: TaskItem): Promise<void> {
@@ -93,7 +95,10 @@ export class TaskStore {
   }
 
   private async writeFileAtomic(uri: vscode.Uri, content: string): Promise<void> {
-    const tempUri = vscode.Uri.joinPath(this.taskListDir, `${uri.path.split('/').pop()}.${Date.now()}.tmp`)
+    const tempUri = vscode.Uri.joinPath(
+      this.taskListDir,
+      `${uri.path.split('/').pop()}.${randomUUID()}.tmp`
+    )
     await vscode.workspace.fs.writeFile(tempUri, Buffer.from(content, 'utf-8'))
     await vscode.workspace.fs.rename(tempUri, uri, { overwrite: true })
   }

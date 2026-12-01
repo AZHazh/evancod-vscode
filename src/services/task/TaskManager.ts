@@ -145,6 +145,11 @@ export class TaskManager {
     return this.sessionContext.getStore()?.sessionId || this.currentSessionId
   }
 
+  /** 兼容历史短 ID；为旧任务及其引用补上会话范围，仍使用同一个共享 Map。 */
+  private resolveTaskId(taskId: string, sessionId = this.getEffectiveSessionId()): string {
+    return sessionId && /^task-\d+$/.test(taskId) ? `${taskId}-${sessionId}` : taskId
+  }
+
   /**
    * 获取当前会话的 TaskStore
    */
@@ -196,7 +201,13 @@ export class TaskManager {
       }
       for (const task of tasks) {
         if (task.sessionId === sessionId) {
-          this.tasks.set(task.id, task)
+          const id = this.resolveTaskId(task.id, sessionId)
+          this.tasks.set(id, {
+            ...task,
+            id,
+            blocks: task.blocks.map(taskId => this.resolveTaskId(taskId, sessionId)),
+            blockedBy: task.blockedBy.map(taskId => this.resolveTaskId(taskId, sessionId)),
+          })
         }
       }
 
@@ -229,8 +240,12 @@ export class TaskManager {
     }
 
     // 生成唯一 ID
-    const id = await taskStore.nextTaskId()
+    const id = this.resolveTaskId(await taskStore.nextTaskId())
     const now = new Date().toISOString()
+    params = {
+      ...params,
+      blockedBy: params.blockedBy?.map(taskId => this.resolveTaskId(taskId)),
+    }
 
     // 验证 blockedBy 任务是否存在
     if (params.blockedBy && params.blockedBy.length > 0) {
@@ -306,6 +321,12 @@ export class TaskManager {
       completionEvidence?: CompletionEvidence[]
     }
   ): Promise<TaskItem> {
+    taskId = this.resolveTaskId(taskId)
+    updates = {
+      ...updates,
+      addBlocks: updates.addBlocks?.map(id => this.resolveTaskId(id)),
+      addBlockedBy: updates.addBlockedBy?.map(id => this.resolveTaskId(id)),
+    }
     const task = this.tasks.get(taskId)
     if (!task || !this.isTaskInCurrentSession(task)) {
       throw new Error(`Task not found: ${taskId}`)
@@ -434,7 +455,7 @@ export class TaskManager {
    * @returns 任务对象
    */
   getTask(taskId: string): TaskItem | undefined {
-    const task = this.tasks.get(taskId)
+    const task = this.tasks.get(this.resolveTaskId(taskId))
     return task && this.isTaskInCurrentSession(task) ? task : undefined
   }
 
@@ -484,6 +505,7 @@ export class TaskManager {
    * @param taskId - 任务 ID
    */
   async deleteTask(taskId: string): Promise<void> {
+    taskId = this.resolveTaskId(taskId)
     const task = this.tasks.get(taskId)
     if (!task || !this.isTaskInCurrentSession(task)) {
       throw new Error(`Task not found: ${taskId}`)
