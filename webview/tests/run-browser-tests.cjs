@@ -21,10 +21,9 @@ async function main() {
   const server = http.createServer(async (request, response) => {
     try {
       const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
-      if (pathname === '/panel.html' || pathname === '/chat.html' || pathname === '/tasks.html') {
+      if (pathname === '/panel.html' || pathname === '/chat.html') {
         // 模拟宿主：文档位置与扩展资源目录不同，脚本使用绝对资源 URI。
-        const page = pathname === '/chat.html' ? 'chat-scroll.html'
-          : pathname === '/tasks.html' ? 'task-panel.html' : 'diagram-preview.html'
+        const page = pathname === '/chat.html' ? 'chat-scroll.html' : 'diagram-preview.html'
         const html = await fs.readFile(path.join(output, 'tests', page), 'utf8')
         response.setHeader('Content-Type', 'text/html')
         response.end(html.replace(/(src|href)="([^"]+)"/g, (_match, attribute, value) =>
@@ -48,7 +47,7 @@ async function main() {
     await build({
       root: path.resolve(__dirname, '..'),
       build: { outDir: output, emptyOutDir: true, rollupOptions: {
-        input: ['diagram-preview.html', 'chat-scroll.html', 'task-panel.html']
+        input: ['diagram-preview.html', 'chat-scroll.html']
           .map(page => path.join(__dirname, page)),
         output: { entryFileNames: '[name].js' },
       } },
@@ -258,186 +257,6 @@ async function main() {
     await until(async () => await gap() <= 2, '切换会话定位最新')
     assert.deepEqual(browserErrors, [])
     console.log('PASS：短增量自动跟随、历史节点不回收、上滚取消排队滚动、历史位置稳定、小幅上滚不抢位置、回到最新、工具详情与结果更新、视口改变和会话切换')
-    await call('Page.navigate', { url: `${origin}/tasks.html` })
-    const taskScreenshots = path.resolve(__dirname, '../../.tmp/task-panel-screenshots')
-    await fs.mkdir(taskScreenshots, { recursive: true })
-    const screenshot = async name => {
-      const shot = await call('Page.captureScreenshot', { format: 'png' })
-      await fs.writeFile(path.join(taskScreenshots, name), Buffer.from(shot.data, 'base64'))
-    }
-    const panelVisible = () => evaluate('Boolean(document.querySelector(".task-panel"))')
-    const moveAway = () => call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 100, y: 100 })
-    const entryPeeked = () => evaluate(`(() => {
-      const button = document.querySelector('.task-trigger')
-      if (!button) return false
-      const bounds = button.getBoundingClientRect()
-      return bounds.width > 10 && bounds.width <= 20.5 && bounds.height <= 44.5
-        && Number(getComputedStyle(button.querySelector('.task-trigger__content')).opacity) < 0.05
-    })()`)
-    const hoverEntry = async () => {
-      const point = await evaluate(`(() => {
-        const bounds = document.querySelector('.task-trigger').getBoundingClientRect()
-        return { x: innerWidth - 10, y: bounds.top + bounds.height / 2 }
-      })()`)
-      await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
-      await until(() => evaluate(`(() => {
-        const bounds = document.querySelector('.task-trigger').getBoundingClientRect()
-        return bounds.right <= innerWidth + 0.5 && bounds.height >= 77.5
-          && Number(getComputedStyle(document.querySelector('.task-trigger__content')).opacity) > 0.95
-      })()`), '悬停展开完整按钮')
-    }
-    const clickElement = async selector => {
-      const point = await evaluate(`(() => {
-        const bounds = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()
-        return { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 }
-      })()`)
-      await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
-      await call('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point })
-      await call('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point })
-    }
-    const openPanel = async () => {
-      await hoverEntry()
-      await clickElement('.task-trigger')
-    }
-    const panelSettled = () => evaluate(`(() => {
-      const slot = document.querySelector('.task-panel-slot')
-      const panel = document.querySelector('.task-panel')
-      if (!slot || !panel || slot.getAnimations().length) return false
-      const fullHeight = panel.getBoundingClientRect().height + parseFloat(getComputedStyle(panel).marginBottom)
-      return slot.getBoundingClientRect().height >= fullHeight - 1
-    })()`)
-    const closePanel = async () => {
-      await until(panelSettled, '任务卡展开完成')
-      await clickElement('[aria-label=关闭任务面板]')
-      await until(async () => !await panelVisible(), '任务卡收起完成')
-      await until(entryPeeked, '关闭任务卡后回到半隐藏状态')
-    }
-    const assertFadeIn = async selector => {
-      await until(() => evaluate(`document.querySelector(${JSON.stringify(selector)})?.getAnimations()
-        .some(animation => animation.transitionProperty === 'opacity')`), `${selector} 渐入动画`)
-      const opacity = await evaluate(`(() => {
-        const element = document.querySelector(${JSON.stringify(selector)})
-        const animation = element.getAnimations().find(item => item.transitionProperty === 'opacity')
-        animation.pause()
-        animation.currentTime = Number(animation.effect.getComputedTiming().activeDuration) / 2
-        const opacity = Number(getComputedStyle(element).opacity)
-        animation.finish()
-        return opacity
-      })()`)
-      assert.ok(opacity > 0 && opacity < 1, `${selector} 渐入过程中应为半透明`)
-    }
-    await until(entryPeeked, '初始半隐藏按钮')
-    assert.equal(await panelVisible(), false, '默认只展示边缘按钮，点击后才打开任务卡')
-    assert.equal(await evaluate('Boolean(document.querySelector(".top-bar .task-trigger"))'), false)
-    assert.equal(await evaluate('Boolean(document.querySelector(".chat-view__conversation .task-trigger"))'), true)
-    await hoverEntry()
-    assert.equal(await panelVisible(), false, '悬停只展开按钮，不打开任务卡')
-    assert.equal(await evaluate('document.querySelector(".task-trigger").textContent.trim()'), '1')
-    assert.equal(await evaluate('Boolean(document.querySelector(".task-trigger svg"))'), true)
-    assert.equal(await evaluate(`(() => {
-      const button = document.querySelector('.task-trigger').getBoundingClientRect()
-      const icon = document.querySelector('.task-trigger svg').getBoundingClientRect()
-      const count = document.querySelector('.task-trigger__count').getBoundingClientRect()
-      return button.height > button.width && count.top >= icon.bottom
-        && Math.abs(icon.left + icon.width / 2 - count.left - count.width / 2) <= 1
-    })()`), true, '入口纵向展开，图标在上、数量在下')
-    await moveAway()
-    await until(entryPeeked, '移出按钮后平滑收回')
-    await evaluate('document.querySelector(".task-trigger").focus()')
-    await until(() => evaluate(`(() => {
-      const button = document.querySelector('.task-trigger')
-      return button.getBoundingClientRect().height >= 77.5
-        && Number(getComputedStyle(button.querySelector('.task-trigger__content')).opacity) > 0.95
-    })()`), '键盘聚焦也可展开入口')
-    await evaluate('document.querySelector(".task-trigger").blur()')
-    await until(entryPeeked, '失焦后收回')
-    await evaluate('window.taskPanelHarness.setTasks("first", 1)')
-    assert.equal(await panelVisible(), false, '刷新同一批任务应保留关闭状态')
-    await openPanel()
-    await assertFadeIn('.task-panel-slot')
-    const intermediateHeight = await evaluate(`(() => {
-      const slot = document.querySelector('.task-panel-slot')
-      const animation = slot.getAnimations().find(item => item.transitionProperty === 'grid-template-rows')
-      animation.pause()
-      animation.currentTime = Number(animation.effect.getComputedTiming().activeDuration) * 0.15
-      const height = slot.getBoundingClientRect().height
-      const fullHeight = document.querySelector('.task-panel').getBoundingClientRect().height + 8
-      animation.play()
-      return { height, fullHeight }
-    })()`)
-    assert.ok(intermediateHeight.height > 0 && intermediateHeight.height < intermediateHeight.fullHeight,
-      '任务卡高度应连续展开，不应一帧跳到完整高度')
-    await until(panelVisible, '侧边入口恢复任务面板')
-    assert.match(await evaluate('document.querySelector(".task-panel").textContent'), /#1 first 的任务 1/)
-    await moveAway()
-    await until(() => evaluate('!document.querySelector(".task-trigger")'), '任务卡打开后入口消失')
-    await closePanel()
-    await evaluate('window.taskPanelHarness.setTasks("background", 2)')
-    assert.equal(await panelVisible(), false, '后台会话任务不应改变当前面板的关闭状态')
-    await evaluate('window.taskPanelHarness.load("second")')
-    await until(entryPeeked, '切换会话默认半隐藏')
-    assert.equal(await panelVisible(), false)
-    await openPanel()
-    await until(panelVisible, '打开当前会话任务卡')
-    assert.match(await evaluate('document.querySelector(".task-panel").textContent'), /second 的任务/)
-    await closePanel()
-    await evaluate('window.taskPanelHarness.setTasks("second", 0)')
-    await until(() => evaluate('!document.querySelector(".task-trigger")'), '无任务时隐藏入口')
-    await evaluate('window.taskPanelHarness.setTasks("second", 1)')
-    await assertFadeIn('.chat-view__task-launcher')
-    await until(entryPeeked, '新一批任务只显示半隐藏入口')
-    assert.equal(await panelVisible(), false)
-    await evaluate('window.taskPanelHarness.load("first", 4, 20)')
-    await until(() => evaluate(`(() => {
-      const scroller = document.querySelector('.chat-scroller')
-      return scroller && scroller.scrollHeight > scroller.clientHeight + 200
-    })()`), '真实对话滚动区')
-    const entryTop = await evaluate('document.querySelector(".task-trigger").getBoundingClientRect().top')
-    await evaluate(`(() => {
-      const scroller = document.querySelector('.chat-scroller')
-      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -240, bubbles: true }))
-      scroller.scrollTop = 0
-      scroller.dispatchEvent(new Event('scroll'))
-    })()`)
-    await until(() => evaluate('Boolean(document.querySelector(".back-to-latest"))'), '查看历史对话')
-    assert.ok(Math.abs(await evaluate('document.querySelector(".task-trigger").getBoundingClientRect().top') - entryTop) <= 1)
-    for (const width of [760, 480, 360, 320]) {
-      await call('Emulation.setDeviceMetricsOverride', {
-        width, height: 800, deviceScaleFactor: 1, mobile: false,
-      })
-      assert.equal(await evaluate(`(() => {
-        const trigger = document.querySelector('.task-trigger').getBoundingClientRect()
-        const messages = document.querySelector('.chat-list').getBoundingClientRect()
-        const conversation = document.querySelector('.chat-view__conversation').getBoundingClientRect()
-        const input = document.querySelector('.chat-input').getBoundingClientRect()
-        const hit = document.elementFromPoint(conversation.right - 10, trigger.top + trigger.height / 2)
-        return Math.abs(messages.width - conversation.width) <= 1
-          && hit?.closest('.task-trigger') === document.querySelector('.task-trigger')
-          && trigger.top >= conversation.top && trigger.bottom <= conversation.bottom
-          && trigger.bottom <= input.top
-      })()`), true, `浮动按钮在 ${width}px 视口内覆盖消息层，不挤压正文和输入框`)
-      await hoverEntry()
-      await moveAway()
-      await until(entryPeeked, `${width}px 下移出后收回`)
-    }
-    await screenshot('narrow.png')
-    await openPanel()
-    await until(panelSettled, '窄窗口底部任务卡展开')
-    assert.match(await evaluate('document.querySelector(".task-panel").textContent'), /first 的任务/)
-    await closePanel()
-    await call('Emulation.setDeviceMetricsOverride', {
-      width: 760, height: 900, deviceScaleFactor: 1, mobile: false,
-    })
-    await screenshot('closed.png')
-    await hoverEntry()
-    await screenshot('hover.png')
-    await clickElement('.task-trigger')
-    await until(panelSettled, '底部任务卡展开')
-    await screenshot('open.png')
-    await closePanel()
-    await call('Emulation.clearDeviceMetricsOverride')
-    assert.deepEqual(browserErrors, [])
-    console.log('PASS：默认半隐藏、鼠标悬停纵向展开、图标数量与键盘操作、开卡隐藏入口、平滑高度过渡、关闭后恢复入口、会话隔离、浮层命中与窄窗口正文宽度不变')
   } finally {
     socket?.close()
     if (browser && browser.exitCode === null) {

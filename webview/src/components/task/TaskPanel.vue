@@ -128,6 +128,9 @@ function taskLabel(task: { id: string; subject: string }) {
   min-width: 0;
 }
 
+.header-left { flex: 1; }
+.header-actions { flex-shrink: 0; }
+
 .title-badge {
   width: 30px;
   height: 30px;
@@ -135,8 +138,8 @@ function taskLabel(task: { id: string; subject: string }) {
   place-items: center;
   flex: 0 0 auto;
   border-radius: 14px;
-  background: #302d3d;
-  color: #c5b9ff;
+  background: color-mix(in srgb, var(--color-primary) 15%, var(--color-surface));
+  color: var(--vscode-textLink-foreground, var(--color-primary));
 }
 
 .title-icon {
@@ -147,17 +150,18 @@ function taskLabel(task: { id: string; subject: string }) {
 .panel-title {
   font-size: 16px;
   font-weight: 800;
-  color: #f2ece8;
+  color: var(--color-text-primary);
   white-space: nowrap;
 }
 
 .progress-track {
   position: relative;
   width: min(220px, 20vw);
+  min-width: 20px;
   height: 8px;
   overflow: hidden;
   border-radius: 999px;
-  background: #3b3938;
+  background: color-mix(in srgb, var(--color-text-secondary) 20%, var(--color-surface));
 }
 
 .progress-fill {
@@ -176,7 +180,7 @@ function taskLabel(task: { id: string; subject: string }) {
 
 .progress-text {
   font-size: 13px;
-  color: #9f9691;
+  color: var(--color-text-secondary);
   white-space: nowrap;
 }
 
@@ -187,13 +191,13 @@ function taskLabel(task: { id: string; subject: string }) {
   display: inline-grid;
   place-items: center;
   background: transparent;
-  color: #9f9691;
+  color: var(--color-text-secondary);
   cursor: pointer;
 }
 
 .icon-button:hover,
 .close-button:hover {
-  color: #f2ece8;
+  color: var(--color-text-primary);
 }
 
 .icon-button svg {
