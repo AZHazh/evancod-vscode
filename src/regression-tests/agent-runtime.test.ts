@@ -7,6 +7,7 @@ import { normalizeOpenAIUsage } from '../core/services/api/shared'
 import { OpenAIChatClient } from '../core/services/api/OpenAIChatClient'
 import { OpenAIResponsesClient } from '../core/services/api/OpenAIResponsesClient'
 import { AnthropicClient } from '../core/services/api/AnthropicClient'
+import { resolveThinkingParam } from '../utils/thinking'
 import { appendRuntimeContext, runtimeSnapshot } from '../services/context/runtimeContext'
 import { ReadToolResultTool } from '../core/tools/execution/ReadToolResultTool'
 import {
@@ -660,6 +661,159 @@ describe('Agent runtime regression invariants', () => {
         image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' },
       },
     ])
+  })
+
+  it('requests reasoning for unlisted models in all protocols using only the user effort', async () => {
+    const model = 'ZHIPU/GLM-5.3-Flash'
+    for (const effortLevel of ['low', 'medium', 'high', 'max'] as const) {
+      for (const apiFormat of ['openai_chat', 'openai_responses', 'anthropic'] as const) {
+        const provider: Provider = {
+          id: 'reasoning-test',
+          name: 'reasoning-test',
+          type: 'custom',
+          apiFormat,
+          baseUrl: 'https://reasoning.test',
+          apiKey: 'test',
+          // 旧配置即使未声明 thinking，也不能再拦截推理开关。
+          modelCapabilities: { [model]: [] },
+          models: { main: model, sonnet: '', opus: '', haiku: '' },
+          createdAt: new Date(0).toISOString(),
+        }
+        let request: any
+        if (apiFormat === 'anthropic') {
+          const client = new AnthropicClient({ provider, model, effortLevel, maxTokens: 8000 })
+          const sdkClient = (client as any).client
+          sdkClient.messages.stream = (body: any) => {
+            request = body
+            return (async function* () { yield { type: 'message_stop' } })()
+          }
+          await client.sendMessageStream([], () => {})
+          if (effortLevel === 'low') {
+            assert.equal(request.thinking, undefined)
+          } else {
+            assert.equal(request.thinking.type, 'enabled')
+            assert.ok(request.thinking.budget_tokens >= 1024)
+            assert.ok(request.thinking.budget_tokens < request.max_tokens)
+          }
+        } else {
+          globalThis.fetch = async (_input, init) => {
+            request = JSON.parse(String(init?.body))
+            const event = apiFormat === 'openai_chat'
+              ? { choices: [{ delta: {}, finish_reason: 'stop' }] }
+              : { type: 'response.completed', response: { status: 'completed', output: [] } }
+            return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`)
+          }
+          const Client = apiFormat === 'openai_chat' ? OpenAIChatClient : OpenAIResponsesClient
+          await new Client({ provider, model, effortLevel }).sendMessageStream([], () => {})
+          const expected = effortLevel === 'low'
+            ? undefined
+            : effortLevel === 'medium' ? 'medium' : 'high'
+          if (apiFormat === 'openai_chat') {
+            assert.equal(request.reasoning_effort, expected)
+            assert.equal(request.reasoning, undefined)
+          } else {
+            assert.equal(request.reasoning?.effort, expected)
+            assert.equal(request.reasoning_effort, undefined)
+            if (effortLevel === 'low') assert.equal(request.reasoning, undefined)
+          }
+        }
+      }
+    }
+  })
+
+  it('keeps adaptive parameter selection separate from the user reasoning switch', () => {
+    const provider = {
+      type: 'custom',
+      apiFormat: 'anthropic',
+      modelCapabilities: { unknown: ['adaptive_thinking'] },
+    } as unknown as Provider
+    assert.deepEqual(
+      resolveThinkingParam({ provider, model: 'unknown', effortLevel: 'high' }),
+      { type: 'adaptive' }
+    )
+    assert.equal(
+      resolveThinkingParam({ provider, model: 'unknown', effortLevel: 'low' }),
+      undefined
+    )
+    assert.deepEqual(
+      resolveThinkingParam({ provider, model: 'other', effortLevel: 'low', sendDisabledWhenOff: true }),
+      { type: 'disabled' }
+    )
+  })
+
+  it('streams Chat reasoning_content separately from the final answer', async () => {
+    globalThis.fetch = async () => {
+      const events = [
+        { choices: [{ delta: { reasoning_content: '检查已有证据' } }] },
+        { choices: [{ delta: { reasoning_content: '并验证', content: '完成' } }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]
+      return new Response(`${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('')}data: [DONE]\n\n`)
+    }
+    const client = new OpenAIChatClient({
+      provider: { apiKey: 'test', baseUrl: 'https://reasoning.test' } as Provider,
+      model: 'ZHIPU/GLM-5.3-Flash',
+      effortLevel: 'high',
+    })
+    const streamed: Array<{ text: string; type: string }> = []
+    const response = await client.sendMessageStream([], (text, type) => {
+      if (text) streamed.push({ text, type })
+    })
+    assert.deepEqual(streamed, [
+      { text: '检查已有证据', type: 'thinking' },
+      { text: '并验证', type: 'thinking' },
+      { text: '完成', type: 'delta' },
+    ])
+    assert.equal(response.content, '完成')
+    assert.equal(response.incomplete, false)
+  })
+
+  it('does not replay a Chat stream after reasoning has already been displayed', async () => {
+    let requests = 0
+    globalThis.fetch = async () => {
+      requests++
+      let pulls = 0
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulls++ === 0) {
+            const event = { choices: [{ delta: { reasoning_content: '已显示的思考' } }] }
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+          } else {
+            controller.error(new TypeError('fetch failed'))
+          }
+        },
+      }, { highWaterMark: 0 }))
+    }
+    const client = new OpenAIChatClient({
+      provider: { apiKey: 'test', baseUrl: 'https://reasoning.test' } as Provider,
+      model: 'unlisted',
+    })
+    const thinking: string[] = []
+    await assert.rejects(client.sendMessageStream([], (text, type) => {
+      if (type === 'thinking') thinking.push(text)
+    }), /fetch failed/)
+    assert.deepEqual(thinking, ['已显示的思考'])
+    assert.equal(requests, 1)
+  })
+
+  it('surfaces unsupported reasoning errors without silently dropping reasoning parameters', async () => {
+    for (const Client of [OpenAIChatClient, OpenAIResponsesClient]) {
+      const requests: any[] = []
+      globalThis.fetch = async (_input, init) => {
+        requests.push(JSON.parse(String(init?.body)))
+        return new Response(JSON.stringify({ error: { message: 'reasoning effort is not supported' } }), {
+          status: 400,
+        })
+      }
+      const client = new Client({
+        provider: { apiKey: 'test', baseUrl: 'https://unsupported-reasoning.test' } as Provider,
+        model: 'unlisted',
+        effortLevel: 'high',
+      })
+      await assert.rejects(client.sendMessageStream([], () => {}), /reasoning effort is not supported/)
+      assert.equal(requests.length, 1)
+      assert.equal(requests[0].reasoning_effort ?? requests[0].reasoning?.effort, 'high')
+    }
   })
 
   it('streams reasoning summaries and falls back when a gateway rejects summary', async () => {

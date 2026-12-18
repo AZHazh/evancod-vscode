@@ -45,6 +45,109 @@ function fixture(sendMessageStream: (...args: any[]) => Promise<any>, maxIterati
   return { engine, events }
 }
 
+test('progress reminders remain hidden and preserve tools, iteration limits and completion', async () => {
+  for (const enabled of [true, false]) {
+    const requests: Message[][] = []
+    const choices: unknown[] = []
+    let executions = 0
+    const { engine, events } = fixture(async (messages, _stream, tools, options) => {
+      requests.push(messages)
+      choices.push(options.toolChoice)
+      assert.equal(tools.length, 1)
+      if (requests.length > 12) return { content: '任务已完成' }
+      return {
+        content: '',
+        toolCalls: [{ id: `read-${requests.length}`, name: 'bash', input: {
+          command: 'cat src/a.ts', description: `调查 ${requests.length}`,
+        } }],
+      }
+    }, 20)
+    Object.assign(engine.config, { cwd: '/workspace', progressRemindersEnabled: enabled })
+    engine.tools = [{ getDefinition: () => ({ name: 'bash', input_schema: { type: 'object' } }) }]
+    engine.executeToolCalls = async (calls: any[]) => {
+      executions++
+      return {
+        noProgress: false,
+        results: calls.map(call => ({ toolCallId: call.id, toolName: 'bash',
+          content: 'const state = 1', isError: false })),
+      }
+    }
+    const result = await engine.query('检查代码并完成任务')
+    assert.equal(result.content, '任务已完成')
+    assert.equal(executions, 12)
+    assert.equal(requests.length, 13)
+    assert.equal(engine.getLastTerminationReason(), 'model_completed')
+    assert.ok(choices.every(choice => choice === undefined))
+    const reminders = engine.getMessages().filter((message: Message) =>
+      message.runtimeContext?.key === 'progress-reminder') as Message[]
+    assert.equal(reminders.length, enabled ? 3 : 0)
+    assert.ok(reminders.every(message => message.internal))
+    assert.ok(events.every(event => event.type !== 'user_input' &&
+      !(event.type === 'system_notification' && event.subtype === 'runtime_notice')))
+    assert.ok(requests.some(messages => messages.some(message =>
+      message.runtimeContext?.key === 'progress-reminder')) === enabled)
+    for (let i = 1; i < requests.length; i++) {
+      assert.deepEqual(requests[i].slice(0, requests[i - 1].length), requests[i - 1])
+    }
+  }
+})
+
+test('progress settings can disable new reminders during a running task', async () => {
+  let requests = 0
+  let enabled = true
+  const { engine } = fixture(async () => {
+    requests++
+    if (requests > 10) return { content: '完成' }
+    if (requests === 4) enabled = false
+    return { content: '', toolCalls: [{ id: `read-${requests}`, name: 'bash',
+      input: { command: 'cat src/a.ts' } }] }
+  }, 15)
+  Object.assign(engine.config, {
+    cwd: '/workspace', progressRemindersEnabled: () => enabled,
+  })
+  engine.executeToolCalls = async (calls: any[]) => ({
+    noProgress: false,
+    results: calls.map(call => ({ toolCallId: call.id, toolName: 'bash',
+      content: 'same evidence', isError: false })),
+  })
+  assert.equal((await engine.query('解释代码')).content, '完成')
+  assert.equal(engine.getMessages().filter((message: Message) =>
+    message.runtimeContext?.key === 'progress-reminder').length, 1)
+})
+
+test('a failing progress observer or settings reader does not interrupt the model loop', async () => {
+  const { ProgressObserver } = requireModule('../core/engine/progress/ProgressObserver')
+  for (const failure of ['observation', 'settings']) {
+    let requests = 0
+    const observerMock = failure === 'observation'
+      ? mock.method(ProgressObserver.prototype, 'observe', () => { throw new Error('observer failed') })
+      : undefined
+    const { engine } = fixture(async () => {
+      requests++
+      if (requests > 4) return { content: '继续完成' }
+      return { content: '', toolCalls: [{ id: `read-${requests}`, name: 'bash',
+        input: { command: 'cat src/a.ts' } }] }
+    }, 8)
+    Object.assign(engine.config, {
+      cwd: '/workspace',
+      progressRemindersEnabled: failure === 'settings'
+        ? () => { throw new Error('settings failed') } : true,
+    })
+    engine.executeToolCalls = async (calls: any[]) => ({
+      noProgress: false,
+      results: calls.map(call => ({ toolCallId: call.id, toolName: 'bash',
+        content: 'evidence', isError: false })),
+    })
+    try {
+      assert.equal((await engine.query('完成任务')).content, '继续完成')
+      assert.equal(requests, 5)
+      assert.equal(engine.getLastTerminationReason(), 'model_completed')
+    } finally {
+      observerMock?.mock.restore()
+    }
+  }
+})
+
 test('steers a running stream with FIFO inputs, preserving partial text and the original task', async () => {
   const started = deferred()
   const preparation = deferred<Message>()

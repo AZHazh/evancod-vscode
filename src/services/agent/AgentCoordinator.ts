@@ -346,6 +346,8 @@ export class AgentCoordinator {
       toolSnapshot: runtimeProfile.toolSnapshot,
       systemPrompt: this.buildSystemPrompt(definition, config.description),
       isDevelopment: this.context.extensionMode === vscode.ExtensionMode.Development,
+      progressRemindersEnabled: () => vscode.workspace.getConfiguration('evancod')
+        .get<boolean>('progressReminders.enabled', true),
     }
 
     const engine = new QueryEngine(engineConfig)

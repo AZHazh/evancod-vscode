@@ -2,7 +2,7 @@
   "name": "vscode-evancod",
   "displayName": "Evancod",
   "description": "AI-powered coding agent for VSCode",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "publisher": "evancod",
   "icon": "resources/extension-icon.png",
   "engines": {
@@ -144,6 +144,11 @@
           "minimum": 1,
           "maximum": 50,
           "description": "有未完成任务且持续取得进展时，单次请求最多自动续跑的执行段数（每段默认 100 轮）"
+        },
+        "evancod.progressReminders.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "重复调查提醒：检测到重复工具调用或重复读取已有证据时，向模型发送有限的内部提醒。不会显示聊天消息，也不会据此停止任务或禁用工具；关闭后仅记录观察结果。"
         }
       }
     }
@@ -154,7 +159,7 @@
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src --ext ts",
-    "test:unit": "tsc -p tsconfig.tests.json && node --test .tmp/out-tests/regression-tests/agent-runtime.test.js .tmp/out-tests/regression-tests/memory.test.js .tmp/out-tests/regression-tests/repetition.test.js .tmp/out-tests/regression-tests/task-workflow.test.js .tmp/out-tests/regression-tests/compaction.test.js .tmp/out-tests/regression-tests/conversation-runtime.test.js .tmp/out-tests/regression-tests/file-preview.test.js .tmp/out-tests/regression-tests/steering.test.js .tmp/out-tests/core/tools/search/__tests__/GrepTool.test.js",
+    "test:unit": "tsc -p tsconfig.tests.json && node --test .tmp/out-tests/core/engine/progress/__tests__/ProgressObserver.test.js .tmp/out-tests/regression-tests/agent-runtime.test.js .tmp/out-tests/regression-tests/memory.test.js .tmp/out-tests/regression-tests/repetition.test.js .tmp/out-tests/regression-tests/task-workflow.test.js .tmp/out-tests/regression-tests/compaction.test.js .tmp/out-tests/regression-tests/conversation-runtime.test.js .tmp/out-tests/regression-tests/file-preview.test.js .tmp/out-tests/regression-tests/steering.test.js .tmp/out-tests/core/tools/search/__tests__/GrepTool.test.js",
     "test": "node ./out/test/runTest.js",
     "install:webview": "cd webview && npm install",
     "build:webview": "npm run install:webview && cd webview && npm run build",

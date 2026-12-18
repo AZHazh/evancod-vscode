@@ -355,8 +355,8 @@ export interface Provider {
   modelContextWindows?: Record<string, number>
   /**
    * 模型能力覆盖配置
-   * 用于让非 Claude 模型（经兼容代理）启用 thinking 等能力
-   * 例如：{ "gpt-4": ["thinking"], "deepseek-chat": ["thinking", "adaptive_thinking"] }
+   * 用于选择 Anthropic 推理参数形态，例如：{ "my-model": ["adaptive_thinking"] }
+   * 旧的 thinking 条目保留兼容，但不再控制推理开关；开关由用户 effortLevel 决定。
    */
   modelCapabilities?: Record<string, string[]>
   createdAt: string

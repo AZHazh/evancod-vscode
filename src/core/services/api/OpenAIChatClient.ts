@@ -40,7 +40,7 @@ export class OpenAIChatClient implements ApiClient {
     tools?: any[],
     options?: ApiClientOptions
   ): Promise<ApiClientResponse> {
-    // 一旦向 UI 吐出正文，就不再重连（避免重复内容）
+    // 一旦向 UI 吐出正文或思考，就不再重连（避免重复内容）
     let streamedContent = false
 
     const body: any = {
@@ -139,6 +139,13 @@ export class OpenAIChatClient implements ApiClient {
           }
           const delta = choice?.delta
           if (!delta) continue
+
+          // DeepSeek、GLM 等兼容端点通过独立字段返回思考增量。
+          // 走已有 thinking 通道，避免混入最终正文。
+          if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+            streamedContent = true
+            onStream(delta.reasoning_content, 'thinking')
+          }
 
           if (delta.content) {
             fullContent += delta.content

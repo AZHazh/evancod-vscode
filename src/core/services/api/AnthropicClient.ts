@@ -110,7 +110,7 @@ export class AnthropicClient implements ApiClient {
     const attempt = async (): Promise<ApiClientResponse> => {
       throwIfAborted(options?.signal)
 
-      // 计算 thinking 参数（结合用户 effortLevel 与模型能力）
+      // 由用户档位开启 thinking，模型适配仅选择参数形态。
       let thinking = resolveThinkingParam({
         provider: this.config.provider,
         model: this.config.model,

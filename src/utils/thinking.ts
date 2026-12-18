@@ -1,21 +1,13 @@
 /**
  * 思考模式（Thinking Mode）核心逻辑
  *
- * 负责将「用户配置（effortLevel）」与「模型能力」结合，
- * 计算出最终发送给 Anthropic API 的 thinking 参数。
- *
- * 判断分两层：
- * 1. 用户是否开启思考（由 effortLevel 决定，低于阈值视为关闭）
- * 2. 模型是否支持思考（modelSupportsThinking / modelSupportsAdaptiveThinking）
- *
- * 只有两者同时满足，才会附加 thinking 参数。
+ * 由用户配置（effortLevel）决定是否发送推理参数，不按模型名称拦截。
+ * Anthropic 的模型适配仅用于选择 adaptive 或 budget 参数形态；
+ * 上游是否支持请求的推理参数，由上游处理并返回结果或错误。
  */
 
 import type { EffortLevel, Provider } from '../types'
-import {
-  modelSupportsThinking,
-  modelSupportsAdaptiveThinking,
-} from './model/modelCapabilities'
+import { modelSupportsAdaptiveThinking } from './model/modelCapabilities'
 import {
   getModelMaxOutputTokens,
   getMaxThinkingTokensForModel,
@@ -35,7 +27,7 @@ export interface ResolveThinkingOptions {
   /** 显式覆盖 budget（可选） */
   budgetTokens?: number
   /**
-   * 是否在模型支持但用户关闭时，显式发送 { type: 'disabled' }
+   * 是否在用户关闭时，显式发送 { type: 'disabled' }
    * 某些代理端点需要显式声明。默认 false（直接不带 thinking 字段）。
    */
   sendDisabledWhenOff?: boolean
@@ -71,18 +63,12 @@ export function resolveThinkingParam(
   const { provider, model, effortLevel = 'medium', budgetTokens, sendDisabledWhenOff } = options
 
   const userEnabled = isThinkingEnabledByEffort(effortLevel)
-  const modelCanThink = modelSupportsThinking(provider, model)
 
   // 用户关闭思考
   if (!userEnabled) {
-    if (modelCanThink && sendDisabledWhenOff) {
+    if (sendDisabledWhenOff) {
       return { type: 'disabled' }
     }
-    return undefined
-  }
-
-  // 模型不支持思考
-  if (!modelCanThink) {
     return undefined
   }
 
@@ -125,7 +111,7 @@ export function resolveMaxTokens(model: string, thinking?: ThinkingParam): numbe
 
 /**
  * OpenAI API 的推理参数
- * 用于 o1, o3 等推理模型
+ * 按用户档位发送，由上游判断模型是否支持
  */
 export type OpenAIReasoningEffort = 'low' | 'medium' | 'high'
 
@@ -137,13 +123,11 @@ export type OpenAIReasoningEffort = 'low' | 'medium' | 'high'
 export function resolveOpenAIReasoningEffort(
   options: ResolveThinkingOptions
 ): OpenAIReasoningEffort | undefined {
-  const { provider, model, effortLevel = 'medium' } = options
+  const { effortLevel = 'medium' } = options
 
   const userEnabled = isThinkingEnabledByEffort(effortLevel)
-  const modelCanThink = modelSupportsThinking(provider, model)
-
-  // 用户关闭思考或模型不支持
-  if (!userEnabled || !modelCanThink) {
+  // 仅用户关闭时省略参数
+  if (!userEnabled) {
     return undefined
   }
 
@@ -151,7 +135,7 @@ export function resolveOpenAIReasoningEffort(
   // low: 不发送参数（已在上面过滤）
   // medium: 'medium'
   // high: 'high'
-  // max: 'high'（OpenAI 只有 low/medium/high 三档）
+  // max: 'high'（沿用当前客户端的三档协议映射）
   switch (effortLevel) {
     case 'medium':
       return 'medium'

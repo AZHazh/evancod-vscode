@@ -72,6 +72,7 @@ import { createBuiltinToolRegistry } from '../tools/registry/BuiltinToolRegistry
 import type { ToolRegistrySnapshot } from '../tools/registry/ToolRegistry'
 import type { ToolCapability, ToolSource } from '../tools/registry/ToolRegistry'
 import { RuntimeProfileResolver } from './RuntimeProfileResolver'
+import { ProgressObserver } from './progress/ProgressObserver'
 import {
   RepetitionDetector,
   hasUnfulfilledActionPromise,
@@ -192,6 +193,9 @@ export interface QueryEngineConfig {
    */
   maxExecutionSegments?: number
 
+  /** 只控制内部软提醒，可动态读取设置；观察结果不参与执行或终止判定。 */
+  progressRemindersEnabled?: boolean | (() => boolean)
+
   /**
    * 是否为开发模式（可选）
    * 控制是否创建调试文件（performance.log）；工具结果归档不受此设置影响。
@@ -287,6 +291,7 @@ function isExplicitContinuationRequest(content: string): boolean {
 }
 
 export class QueryEngine {
+  private progressObserver?: ProgressObserver
   /**
    * 配置
    */
@@ -902,6 +907,7 @@ Skill 使用契约：
       this.activeThinkingBlockId = undefined
       this.acceptingUserInput = true
       this.pendingUserInputs ||= []
+      this.progressObserver = new ProgressObserver(this.config.cwd)
 
       this.onAgentEventCallback?.({ type: 'status', state: 'running', verb: 'query' })
 
@@ -1017,6 +1023,7 @@ Skill 使用契约：
       while (iteration < MAX_TOTAL_ITERATIONS || this.pendingUserInputs.length > 0) {
         const steered = this.pendingUserInputs.length > 0 && (await this.drainUserInputs())
         if (steered) {
+          this.progressObserver?.reset()
           this.toolOrchestrator?.resetDedup()
           continuationCount = 0
           taskContinuationCount = 0
@@ -1505,6 +1512,8 @@ Skill 使用契约：
 
           if (this.pendingUserInputs.length) continue
 
+          this.observeToolProgress(assistantToolCalls, toolResults)
+
           // exit_plan_mode 只有在用户批准后才会成功返回。此时必须让模型至少
           // 成功调用一次真正的写入/执行工具，避免批准后直接输出空泛总结。
           if (
@@ -1831,6 +1840,7 @@ Skill 使用契约：
       throw err
     } finally {
       this.acceptingUserInput = false
+      this.progressObserver = undefined
       this.activeModelRequest = undefined
       for (const input of this.pendingUserInputs.splice(0)) {
         input.reject(
@@ -1991,6 +2001,27 @@ Skill 使用契约：
     }
 
     return this.toolOrchestrator.runTools(toolCalls)
+  }
+
+  private observeToolProgress(
+    calls: ToolCall[], results: RunToolsOutcome['results']
+  ): void {
+    if (!this.progressObserver) return
+    try {
+      const setting = this.config.progressRemindersEnabled
+      const enabled = typeof setting === 'function' ? setting() : setting !== false
+      const planRestricted = this.config.permissionMode === 'plan' &&
+        this.config.planModeManager?.getState(this.config.sessionId || '') !== 'approved'
+      const reminder = this.progressObserver?.observe(
+        calls, results, enabled, Boolean(this.config.readOnly || planRestricted)
+      )
+      if (reminder) this.config.messages.push({ ...reminder, id: this.generateId() })
+      // 不发送前端事件，不改变 noProgress、工具选择、执行预算或终止条件。
+      performanceLog('query.progress.observed', { ...this.progressObserver?.getSnapshot() })
+    } catch {
+      // 设置读取或旁路记录异常不能中断主任务。
+      this.progressObserver = undefined
+    }
   }
 
   /**
@@ -2391,6 +2422,7 @@ Skill 使用契约：
     this.contextBudget.markCompacted()
     this.toolOrchestrator?.resetDedup()
     this.lastCompactionFailure = undefined
+    this.progressObserver?.resetEvidence()
     return record
   }
 }

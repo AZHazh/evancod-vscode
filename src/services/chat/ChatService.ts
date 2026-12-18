@@ -1768,6 +1768,8 @@ export class ChatService {
       buildRuntimeContext: () => this.buildRuntimeMessages(session).filter(message => message.id === 'runtime-context' && !message.runtimeContext),
       onCompaction: record => this.persistCompaction(session, record),
       maxExecutionSegments,
+      progressRemindersEnabled: () => vscode.workspace.getConfiguration('evancod')
+        .get<boolean>('progressReminders.enabled', true),
     })
     runtime.engine = engine
 
