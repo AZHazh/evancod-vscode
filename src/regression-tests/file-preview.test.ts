@@ -34,6 +34,7 @@ let shown: any[] = []
 let warnings: string[] = []
 let searches: string[] = []
 let providers: any[] = []
+let commands: { command: string; args: unknown[] }[] = []
 const vscode = {
   Uri, Position, Range, ViewColumn: { One: 1 }, FileType: { File: 1, Directory: 2 },
   workspace: {
@@ -67,7 +68,9 @@ const vscode = {
     },
     showWarningMessage: (message: string) => { warnings.push(message) },
   },
-  commands: { executeCommand: async () => undefined },
+  commands: { executeCommand: async (command: string, ...args: unknown[]) => {
+    commands.push({ command, args })
+  } },
 }
 
 const loader = Module as unknown as { _load: (id: string, ...args: unknown[]) => unknown }
@@ -102,6 +105,7 @@ beforeEach(() => {
   warnings = []
   searches = []
   providers = []
+  commands = []
 })
 
 test('parses Windows paths, URI encoding, UNC, line/column and ranges separately', () => {
@@ -135,6 +139,23 @@ test('does not replace a missing absolute path with a same-name file', async () 
   assert.equal(opened.length, 0)
   assert.equal(searches.length, 0)
   assert.equal(warnings.length, 1)
+})
+
+test('opens literal changed paths outside the workspace and preserves file name characters', async () => {
+  const target = path.resolve(baseDir, '..', 'other directory', 'literal%20.md#L8')
+  const image = path.resolve(baseDir, '..', 'other directory', 'diagram.png')
+  files.set(target, 1)
+  files.set(image, 1)
+  const instance = manager()
+  await instance.handleFileOpen(target, 4, true)
+  await instance.handleFileOpen(image, undefined, true)
+  assert.equal(opened[0].uri.fsPath, target)
+  assert.deepEqual(shown[0].options.selection.start, new Position(3, 0))
+  assert.deepEqual(commands.at(-1), {
+    command: 'vscode.open', args: [Uri.file(image), { preview: false, viewColumn: 1 }],
+  })
+  assert.deepEqual(searches, [])
+  assert.deepEqual(warnings, [])
 })
 
 test('resolves session-relative and project-prefixed links without shortening the target', async () => {

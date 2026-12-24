@@ -133,6 +133,7 @@ export interface Message {
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
   timestamp: number
+  steering?: boolean
   internal?: boolean
   toolCalls?: ToolCall[]
   toolCallId?: string
@@ -241,6 +242,7 @@ export type UIMessage =
   | {
       id: string
       type: 'user_text'
+      steering?: boolean
       content: string
       timestamp: number
       attachments?: AttachmentContext[]
@@ -258,6 +260,7 @@ export type UIMessage =
       endedAt?: number
     }
   | { id: string; type: 'thinking'; content: string; timestamp: number; endedAt?: number }
+  | { id: string; type: 'stream_retry'; message: string; timestamp: number }
   | {
       id: string
       type: 'context_compaction'
@@ -411,6 +414,7 @@ export type AgentServerEvent =
     }
   | { type: 'content_delta'; text?: string; toolInput?: string; itemId?: string }
   | { type: 'content_discard'; itemId?: string }
+  | { type: 'stream_retry'; message: string; id?: string; timestamp?: number }
   | {
       type: 'tool_use_complete'
       toolName: string

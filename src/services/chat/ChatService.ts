@@ -836,7 +836,7 @@ export class ChatService {
       composed.modelContent,
     ].join('\n\n')
     return {
-      id: messageId, role: 'user', content, timestamp: Date.now(),
+      id: messageId, role: 'user', content, timestamp: Date.now(), steering: true,
       contentBlocks: this.buildUserContentBlocks(prompt, attachmentContexts, true),
       attachments: attachmentContexts, inlineSegments,
     }
@@ -1924,7 +1924,7 @@ export class ChatService {
         this.appendOrUpdateTranscript(session, {
           id: event.message.id, type: 'user_text', content: event.message.content,
           timestamp: event.message.timestamp, attachments: event.message.attachments,
-          inlineSegments: event.message.inlineSegments,
+          inlineSegments: event.message.inlineSegments, steering: event.message.steering,
         })
         session.updatedAt = now
         session.messageCount = session.messages.length
@@ -1971,6 +1971,20 @@ export class ChatService {
           block => block.id !== itemId
         )
         this.activeAssistantBlockIds.delete(session.id)
+        break
+      }
+
+      case 'stream_retry': {
+        this.finalizeCurrentThinkingSegment(session)
+        this.finalizeCurrentStreamingAssistant(session, 'commentary', 'interrupted')
+        const id = this.generateId()
+        this.appendOrUpdateTranscript(session, {
+          id,
+          type: 'stream_retry',
+          message: event.message,
+          timestamp: now,
+        })
+        emittedEvent = { ...event, id, timestamp: now }
         break
       }
 
@@ -2326,7 +2340,7 @@ export class ChatService {
         block.type === 'assistant_text' && block.id === itemId
     )
     // 新协议从首个增量起保留 ID；旧协议的固定临时 ID 仅在此处迁移。
-    if (streaming && streaming.content.trim()) {
+    if (streaming?.content) {
       if (itemId === 'streaming-assistant') streaming.id = this.generateId()
       streaming.phase = phase
       streaming.status = status
@@ -2551,6 +2565,14 @@ function summarizeMetadata(metadata: unknown): unknown {
   for (const key of [
     'path',
     'absolutePath',
+    'filePath',
+    'source',
+    'sourcePath',
+    'destination',
+    'action',
+    'type',
+    'changed',
+    'lineChanges',
     'size',
     'totalBytes',
     'returnedOffset',

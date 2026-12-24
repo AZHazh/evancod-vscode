@@ -5,8 +5,9 @@ import { useChatStore } from '../src/stores/chat'
 import type { UIMessage } from '../src/types'
 import '../src/styles/globals.scss'
 
+const posted: unknown[] = []
 window.acquireVsCodeApi = () => ({
-  postMessage: () => {}, getState: () => undefined, setState: () => undefined,
+  postMessage: message => posted.push(message), getState: () => undefined, setState: () => undefined,
 })
 const app = createApp({
   render: () => h('main', { class: 'scroll-test-shell', style: {
@@ -45,7 +46,7 @@ function append(text: string) {
 }
 
 ;(window as any).scrollHarness = {
-  load, append, nextTick,
+  load, append, nextTick, posted,
   addTool() {
     store.uiMessages.push({ id: 'scroll-tool', type: 'tool_use', toolUseId: 'scroll-tool',
       toolName: 'grep', input: { pattern: 'storeMap' }, isPending: true, timestamp: 1002 })
@@ -54,6 +55,28 @@ function append(text: string) {
   finishTool() {
     send('agent.event', { sessionId: store.currentSession?.id, type: 'tool_result',
       toolUseId: 'scroll-tool', content: '搜索结果\n'.repeat(200), isError: false })
+  },
+  loadFileSummary() {
+    const id = 'file-summary'
+    const transcript: UIMessage[] = [
+      { id: 'files-user', type: 'user_text', content: '修改文件', timestamp: 0 },
+    ]
+    for (let index = 1; index <= 6; index++) {
+      const toolUseId = `edit-${index}`
+      transcript.push(
+        { id: toolUseId, type: 'tool_use', toolUseId, toolName: 'edit_file', input: {}, timestamp: index },
+        { id: `${toolUseId}:result`, type: 'tool_result', toolUseId, isError: false, timestamp: index,
+          content: { success: true, metadata: { absolutePath: `D:\\Other Project\\file-${index}.ts`,
+            lineChanges: { added: 3, removed: 1, line: index } } } },
+      )
+    }
+    transcript.push({ id: 'files-final', type: 'assistant_text', content: '已完成本轮修改。',
+      phase: 'commentary', status: 'streaming', timestamp: 8 })
+    send('session.restored', { session: { id, transcript, messages: [], isRunning: true } })
+    send('chat.status', { state: 'running' })
+  },
+  completeFileSummary() {
+    send('agent.event', { sessionId: 'file-summary', type: 'message_complete', completed: true })
   },
 }
 load()

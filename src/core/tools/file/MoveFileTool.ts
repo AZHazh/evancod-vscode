@@ -175,6 +175,8 @@ export class MoveFileTool extends Tool {
       return this.createSuccessResult(message, {
         source: args.source,
         destination: args.destination,
+        sourcePath,
+        absolutePath: destPath,
         operation,
       })
     } catch (error) {

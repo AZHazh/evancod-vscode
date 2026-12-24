@@ -13,14 +13,17 @@ import PlanApproval from '@/components/plan/PlanApproval.vue'
 import InlineImageGallery from './InlineImageGallery.vue'
 import GeneratedImageBlock from './GeneratedImageBlock.vue'
 import AgentCard from './AgentCard.vue'
+import FileChangeList from './FileChangeList.vue'
 import SkillBadge from '@/components/common/SkillBadge.vue'
 import { useVSCode } from '@/composables/useVSCode'
 import { copyText } from '@/utils/clipboard'
 import { isFinalAnswer } from '@/utils/conversationGrouping'
+import type { FileChange } from '@/utils/fileChanges'
 import { collapseLongText, pastedTextTitle } from '@/utils/pastedText'
 
 const props = defineProps<{
   message: UIMessage
+  fileChanges?: FileChange[]
 }>()
 
 const chatStore = useChatStore()
@@ -45,6 +48,10 @@ function rejectPlan(reason: string) {
 function openFile(filePath: string, line?: number) {
   if (!filePath) return
   vscode.postMessage({ type: 'file.open', data: { path: filePath, line } })
+}
+
+function openChangedFile(path: string, line?: number) {
+  vscode.postMessage({ type: 'file.open', data: { path, line, literal: true } })
 }
 
 function openPastedText(segment: InlineMessageSegment) {
@@ -207,6 +214,11 @@ async function copyMessage() {
             @file-open="openFile"
           />
         </div>
+        <FileChangeList
+          v-if="showCopy && fileChanges?.length"
+          :changes="fileChanges"
+          @open="openChangedFile"
+        />
         <span v-if="message.status === 'interrupted'" class="assistant-message__interrupted">
           本轮未完成
         </span>
@@ -228,6 +240,10 @@ async function copyMessage() {
       :status="message.status"
       :message="message.message"
     />
+
+    <div v-else-if="message.type === 'stream_retry'" class="stream-retry" role="status">
+      {{ message.message }}
+    </div>
 
     <ThinkingBlock
       v-else-if="message.type === 'thinking'"
@@ -431,6 +447,13 @@ async function copyMessage() {
   margin-top: 6px;
   font-size: 11px;
   color: var(--chat-color-text-tertiary);
+}
+
+.stream-retry {
+  padding: 2px 0;
+  color: var(--chat-color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .assistant-message__bubble--document {

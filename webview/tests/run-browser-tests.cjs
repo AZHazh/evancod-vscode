@@ -257,6 +257,40 @@ async function main() {
     await until(async () => await gap() <= 2, '切换会话定位最新')
     assert.deepEqual(browserErrors, [])
     console.log('PASS：短增量自动跟随、历史节点不回收、上滚取消排队滚动、历史位置稳定、小幅上滚不抢位置、回到最新、工具详情与结果更新、视口改变和会话切换')
+    await call('Page.navigate', { url: `${origin}/chat.html?file-summary` })
+    await until(() => evaluate('location.search === "?file-summary" && Boolean(window.scrollHarness)'), '文件总结测试页挂载')
+    await evaluate('window.scrollHarness.loadFileSummary()')
+    await until(() => evaluate('document.body.textContent.includes("已完成本轮修改。")'), '总结文本显示')
+    assert.equal(await evaluate('document.querySelectorAll(".file-change").length'), 0)
+    await evaluate('window.scrollHarness.completeFileSummary()')
+    await until(() => evaluate('document.querySelectorAll(".file-change").length === 6'), '文件卡片显示')
+    await until(async () => await gap() <= 2, '总结卡片显示后跟随底部')
+    assert.ok(await evaluate(`(() => {
+      const list = document.querySelector('.file-changes')
+      const cards = list.querySelectorAll('.file-change')
+      const bounds = list.getBoundingClientRect()
+      return list.previousElementSibling.textContent.includes('已完成本轮修改。') &&
+        Math.abs(cards[4].getBoundingClientRect().bottom - bounds.bottom) < 1 &&
+        cards[5].getBoundingClientRect().top > bounds.bottom && list.scrollHeight > list.clientHeight &&
+        cards[0].textContent.includes('+3') && cards[0].textContent.includes('−1')
+    })()`))
+    const coordinates = await evaluate(`new Promise(resolve => requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const bounds = document.querySelector('.file-changes').getBoundingClientRect()
+        resolve({ x: bounds.left + 25, y: bounds.top + 25 })
+      })
+    }))`)
+    assert.ok(await evaluate(`Boolean(document.elementFromPoint(${coordinates.x}, ${coordinates.y})?.closest('.file-changes'))`))
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...coordinates })
+    await call('Input.dispatchMouseEvent', { type: 'mouseWheel', ...coordinates, deltaX: 0, deltaY: 120 })
+    await until(() => evaluate('document.querySelector(".file-changes").scrollTop > 0'), '内部文件列表滚动')
+    assert.ok(await gap() <= 2)
+    await evaluate('[...document.querySelectorAll(".file-change")].at(-1).click()')
+    assert.deepEqual(await evaluate('window.scrollHarness.posted.at(-1)'), {
+      type: 'file.open', data: { path: 'D:\\Other Project\\file-6.ts', line: 6, literal: true },
+    })
+    assert.deepEqual(browserErrors, [])
+    console.log('PASS：总结下方显示文件卡片、五张卡片高度、内部滚动和外部绝对路径打开请求')
   } finally {
     socket?.close()
     if (browser && browser.exitCode === null) {

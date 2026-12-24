@@ -25,6 +25,7 @@
 import { Tool, type ToolDefinition, type ToolResult } from '../base/Tool'
 import { IFileSystemAdapter } from '../../../adapters/FileSystemAdapter'
 import * as path from 'path'
+import { getLineChanges, MAX_LINE_DIFF_SIZE } from './lineChanges'
 
 /**
  * FileWriteTool 参数
@@ -137,6 +138,17 @@ export class FileWriteTool extends Tool {
       // 4. 检查文件是否已存在
       const exists = await this.fs.exists(absolutePath)
       const action = exists ? 'overwritten' : 'created'
+      let originalContent: string | undefined = exists ? undefined : ''
+      if (exists && args.content.length <= MAX_LINE_DIFF_SIZE) {
+        try {
+          const stat = await this.fs.stat(absolutePath)
+          if (stat.isFile && stat.size + args.content.length <= MAX_LINE_DIFF_SIZE) {
+            originalContent = await this.fs.readFile(absolutePath)
+          }
+        } catch {
+          // 统计行数是可选的，读取失败仍按写入操作本身的结果报告。
+        }
+      }
 
       // 5. 写入文件（FileSystemAdapter 会自动创建父目录）
       await this.fs.writeFile(absolutePath, args.content)
@@ -151,6 +163,10 @@ export class FileWriteTool extends Tool {
         absolutePath,
         action,
         size: args.content.length,
+        changed: !exists || originalContent !== args.content,
+        lineChanges: originalContent === undefined
+          ? undefined
+          : getLineChanges(originalContent, args.content),
       })
     } catch (error) {
       return this.createErrorResult(error)

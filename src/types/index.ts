@@ -164,6 +164,7 @@ export type AgentTranscriptBlock =
   | {
       id: string
       type: 'user_text'
+      steering?: boolean
       content: string
       timestamp: number
       attachments?: AttachmentContext[]
@@ -180,6 +181,7 @@ export type AgentTranscriptBlock =
       endedAt?: number
     }
   | { id: string; type: 'thinking'; content: string; timestamp: number; endedAt?: number }
+  | { id: string; type: 'stream_retry'; message: string; timestamp: number }
   | {
       id: string
       type: 'context_compaction'
@@ -258,6 +260,7 @@ export interface Message {
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
   timestamp: number
+  steering?: boolean
   /** 仅供模型运行时控制流程；会持久化以支持恢复，但不在 UI 展示。 */
   internal?: boolean
   /** 已发送的运行时快照，随历史持久化，恢复后只追加发生变化的状态。 */

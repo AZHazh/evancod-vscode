@@ -600,6 +600,7 @@ export const useChatStore = defineStore('chat', () => {
           timestamp: message.timestamp,
           attachments: message.attachments,
           inlineSegments: message.inlineSegments,
+          steering: message.steering,
         })
         continue
       }
@@ -779,6 +780,7 @@ export const useChatStore = defineStore('chat', () => {
             ...optimistic, id: event.message.id, type: 'user_text',
             content: event.message.content, timestamp: event.message.timestamp,
             attachments: event.message.attachments, inlineSegments: event.message.inlineSegments,
+            steering: event.message.steering,
           })
         }
         if (currentSession.value &&
@@ -844,6 +846,17 @@ export const useChatStore = defineStore('chat', () => {
         streamingText.value = ''
         streamingAssistantIndex = -1
         activeAssistantMessageId.value = null
+        break
+      }
+
+      case 'stream_retry': {
+        const { id, timestamp, message } = event
+        if (!id || timestamp === undefined || uiMessages.value.some(item => item.id === id)) break
+        flushStreamingRafs()
+        finalizeCurrentThinkingSegment()
+        finalizeCurrentAssistantSegment('commentary', 'interrupted')
+        uiMessages.value.push({ id, type: 'stream_retry', message, timestamp })
+        chatState.value = 'thinking'
         break
       }
 
@@ -1196,7 +1209,7 @@ export const useChatStore = defineStore('chat', () => {
     if (existingIndex === -1) return
 
     const existing = uiMessages.value[existingIndex]
-    if (existing.type !== 'assistant_text' || !existing.content.trim()) {
+    if (existing.type !== 'assistant_text' || !existing.content) {
       // 空的流式块直接移除，避免残留空气泡
       if (existingIndex !== -1) uiMessages.value.splice(existingIndex, 1)
       return

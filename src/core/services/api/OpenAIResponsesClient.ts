@@ -151,7 +151,7 @@ export class OpenAIResponsesClient implements ApiClient {
         if (!data) continue
         if (data === '[DONE]') {
           receivedDone = true
-          continue
+          break
         }
 
         let event: any
@@ -163,28 +163,29 @@ export class OpenAIResponsesClient implements ApiClient {
 
         const type: string = typeof event.type === 'string' ? event.type : ''
 
-        if (type === 'response.completed') {
-          receivedTerminalEvent = true
-          usage = normalizeOpenAIUsage(event.response?.usage)
-          stopReason = event.response?.status || 'completed'
-          continue
-        }
-
-        if (type === 'response.incomplete') {
-          receivedTerminalEvent = true
-          responseIncomplete = true
-          usage = normalizeOpenAIUsage(event.response?.usage)
-          stopReason =
-            event.response?.incomplete_details?.reason ||
-            event.response?.status ||
-            'incomplete'
-          continue
-        }
-
-        if (type === 'response.failed' || type === 'error') {
+        const status = event.response?.status
+        if (
+          type === 'response.failed' ||
+          type === 'error' ||
+          (type === 'response.done' && ['failed', 'cancelled', 'canceled'].includes(status))
+        ) {
           const message =
             event.response?.error?.message || event.error?.message || event.message || 'Responses 流执行失败'
           throw new Error(message)
+        }
+
+        if (
+          type === 'response.completed' ||
+          type === 'response.incomplete' ||
+          type === 'response.done'
+        ) {
+          receivedTerminalEvent = true
+          responseIncomplete = type === 'response.incomplete' || status === 'incomplete'
+          usage = normalizeOpenAIUsage(event.response?.usage)
+          stopReason = responseIncomplete
+            ? event.response?.incomplete_details?.reason || 'incomplete'
+            : status || 'completed'
+          break
         }
 
         // === 推理内容：完整推理文本（工具调用前的说明） ===
@@ -313,6 +314,10 @@ export class OpenAIResponsesClient implements ApiClient {
         // 其余事件（output_text.done / content_part.* / output_item.done 等）不重复累计文本，
         // 避免 delta 与 done.text 双计。
       }
+      if (receivedDone || receivedTerminalEvent) {
+        void reader.cancel().catch(() => undefined)
+        break
+      }
     }
 
     // 流结束兜底：仅有图片、无后续文本时也要落定
@@ -344,6 +349,7 @@ export class OpenAIResponsesClient implements ApiClient {
     try {
       return await withStreamRetry(attempt, {
         signal: options?.signal,
+        onRetry: options?.onRetry,
         hasStreamedContent: () => streamedContent,
       })
     } catch (error) {
@@ -358,6 +364,7 @@ export class OpenAIResponsesClient implements ApiClient {
         console.warn('[OpenAIResponsesClient] 上游不支持 reasoning.summary，已降级重试')
         return withStreamRetry(attempt, {
           signal: options?.signal,
+          onRetry: options?.onRetry,
           hasStreamedContent: () => streamedContent,
         })
       }

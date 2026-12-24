@@ -158,6 +158,35 @@ describe('provider independent conversation lifecycle', () => {
     assert.equal((session.transcript?.[1] as any).phase, 'final')
   })
 
+  it('keeps interrupted output and the retry notice when a new attempt completes', () => {
+    const { session, emit } = fixture()
+    const partial = emit({ type: 'content_delta', text: '保留这一段' })
+    const retry = emit({ type: 'stream_retry', message: '检测到重复，开始重试' })
+    const final = emit({ type: 'content_delta', text: '完整结果' })
+    emit({ type: 'message_complete', completed: true })
+
+    assert.equal(partial.type, 'content_delta')
+    assert.equal(retry.type, 'stream_retry')
+    assert.equal(final.type, 'content_delta')
+    const transcript = prepareSessionForPersistence(session).transcript
+    assert.deepEqual(transcript?.map(block => block.id), [partial.itemId, retry.id, final.itemId])
+    assert.ok(transcript?.[0].type === 'assistant_text' && transcript[0].status === 'interrupted')
+    assert.ok(transcript[1].type === 'stream_retry' && transcript[1].message === retry.message)
+    assert.ok(transcript[2].type === 'assistant_text' && transcript[2].phase === 'final')
+  })
+
+  it('persists whitespace-only text as a completed assistant answer', () => {
+    const { session, emit } = fixture()
+    const content = ' \n \t '
+    emit({ type: 'content_delta', text: content })
+    emit({ type: 'message_complete', completed: true })
+
+    const answer = prepareSessionForPersistence(session).transcript?.[0]
+    assert.equal(answer?.type, 'assistant_text')
+    assert.equal(answer.content, content)
+    assert.equal(answer.status, 'complete')
+  })
+
   it('expires restored streams and permissions without changing finished results', () => {
     const { service, session, emit } = fixture()
     emit({ type: 'thinking', blockId: 'think', text: '分析' })

@@ -73,11 +73,6 @@ import type { ToolRegistrySnapshot } from '../tools/registry/ToolRegistry'
 import type { ToolCapability, ToolSource } from '../tools/registry/ToolRegistry'
 import { RuntimeProfileResolver } from './RuntimeProfileResolver'
 import { ProgressObserver } from './progress/ProgressObserver'
-import {
-  RepetitionDetector,
-  hasUnfulfilledActionPromise,
-  isDegenerateRepetition,
-} from './repetition'
 
 /**
  * QueryEngine 配置
@@ -973,13 +968,14 @@ Skill 使用契约：
       // 直接输出总结，因此保留本轮查询的强制执行状态，直到至少成功调用一个
       // 写入或执行工具。
       let planExecutionRequired = false
-      // 下一次请求强制 tool_choice=required（仅生效一次）：用于复读退化恢复、
-      // 以及模型声明了要执行的动作却没有发出工具调用时。
-      let forceToolChoiceOnce = false
-      let degenerateRetryCount = 0
-      const MAX_DEGENERATE_RETRIES = 2
-      let promiseNudgeCount = 0
-      const MAX_PROMISE_NUDGES = 2
+      const onTransportRetry = (attempt: number, maxAttempts: number) => {
+        this.flushPendingDeltas()
+        this.activeThinkingBlockId = undefined
+        this.onAgentEventCallback?.({
+          type: 'stream_retry',
+          message: `上游请求暂时失败，将自动重试（${attempt}/${maxAttempts}）。`,
+        })
+      }
       let taskCompletionReviewRequested = false
       let contextRecoveryAttempted = false
       let taskWorkflowActive =
@@ -1027,14 +1023,11 @@ Skill 使用契约：
           this.toolOrchestrator?.resetDedup()
           continuationCount = 0
           taskContinuationCount = 0
-          promiseNudgeCount = 0
           consecutiveNoProgressTurns = 0
           repeatedErrorTurns = 0
           lastErrorSignature = ''
           consecutiveEmptyResponses = 0
-          degenerateRetryCount = 0
           taskCompletionReviewRequested = false
-          forceToolChoiceOnce = false
         }
         if (!steered && iteration > 0 && iteration % ITERATIONS_PER_SEGMENT === 0) {
           const unfinishedTasksAtCheckpoint =
@@ -1165,11 +1158,9 @@ Skill 使用契约：
           serializedBytes: Buffer.byteLength(serializedRequest, 'utf8'),
         })
 
-        const continuingOutput =
-          continuationCount > 0 || taskContinuationCount > 0 || promiseNudgeCount > 0
+        const continuingOutput = continuationCount > 0 || taskContinuationCount > 0
         const apiStartedAt = performance.now()
-        // 每次请求单独的 AbortController：检测到复读退化时只中止本次请求，
-        // 不影响整个查询的取消状态。用户取消时联动中止。
+        // 单独取消上游请求，便于接收新的用户指令。整轮取消时也联动中止。
         // 压缩期间收到的消息也必须先入历史，再构造下一次请求。
         if (this.pendingUserInputs.length) continue
         const requestController = new AbortController()
@@ -1177,10 +1168,7 @@ Skill 使用契约：
         let streamedContent = ''
         const abortRequest = () => requestController.abort()
         this.abortController.signal.addEventListener('abort', abortRequest, { once: true })
-        const repetitionDetector = new RepetitionDetector()
-        const toolChoiceRequired =
-          this.requiresPlanToolUse() || planExecutionRequired || forceToolChoiceOnce
-        forceToolChoiceOnce = false
+        const toolChoiceRequired = this.requiresPlanToolUse() || planExecutionRequired
         let response: ApiClientResponse
         try {
           response = await this.apiClient.sendMessageStream(
@@ -1195,14 +1183,7 @@ Skill 使用契约：
                 return
               }
 
-              if (type === 'thinking' || type === 'delta') {
-                if (repetitionDetector.push(type, delta)) {
-                  console.warn('Detected degenerate repetition in model output, aborting request')
-                  requestController.abort()
-                  return
-                }
-              }
-
+              // 正文和思考是流的载荷，完成或截断由上游的状态决定。
               if (type === 'thinking') {
                 // 思考增量：单独走 thinking 事件，交由 UI 折叠展示
                 // 性能优化：批量合并，每 32ms 发送一次
@@ -1223,6 +1204,7 @@ Skill 使用契约：
             {
               signal: requestController.signal,
               toolChoice: toolChoiceRequired ? 'required' : undefined,
+              onRetry: continuingOutput ? undefined : onTransportRetry,
               onImageEvent: (event: ImageStreamEvent) => {
                 if (this.cancelled) return
                 this.handleImageStreamEvent(event, imageSavePromises)
@@ -1263,8 +1245,7 @@ Skill 使用契约：
                 throw compactError
               }
             }
-            if (!repetitionDetector.isDetected || this.abortController.signal.aborted) throw error
-            response = { content: '', degenerate: true }
+            throw error
           }
         } finally {
           this.activeModelRequest = undefined
@@ -1304,39 +1285,6 @@ Skill 使用契约：
         this.contextBudget.recordServerUsage(requestBudget.estimatedTokens, response.usage)
         totalUsage = mergeUsage(totalUsage, response.usage)
         this.emitContextUsage(totalUsage)
-
-        // 输出退化为复读：丢弃整段输出，不写入历史（写回会被模型当作上下文继续复读），
-        // 用一条中性的恢复指令重发，并强制本次以工具调用开头。
-        if (
-          response.degenerate ||
-          repetitionDetector.isDetected ||
-          (response.incomplete && isDegenerateRepetition(assistantContent))
-        ) {
-          degenerateRetryCount++
-          this.flushPendingDeltas()
-          this.onAgentEventCallback?.({ type: 'content_discard' })
-          if (degenerateRetryCount > MAX_DEGENERATE_RETRIES) {
-            throw new Error(
-              '模型输出连续陷入重复，已停止本次执行。已完成的工具结果均已保留，可发送“继续”恢复。'
-            )
-          }
-          this.onAgentEventCallback?.({
-            type: 'system_notification',
-            subtype: 'runtime_notice',
-            data: { message: '检测到模型输出重复，已丢弃该段输出并重试', success: true },
-          })
-          this.config.messages.push({
-            id: this.generateId(),
-            role: 'user',
-            content:
-              '[内部恢复] 上一段输出出现重复已被丢弃。请基于已有的工具结果，' +
-              '直接调用下一步需要的工具；无需复述计划。',
-            timestamp: Date.now(),
-            internal: true,
-          })
-          forceToolChoiceOnce = true
-          continue
-        }
 
         // 计划审批依赖 enter/exit_plan_mode 的工具调用。部分 OpenAI 兼容模型或中转层
         // 即使收到 tool_choice=required 仍可能返回纯文本；不能把这类响应当作计划完成。
@@ -1385,12 +1333,10 @@ Skill 使用契约：
           continuationCount++
           if (continuationCount > MAX_OUTPUT_CONTINUATIONS) {
             terminationReason = 'output_limit'
+            const stopReason = response.stopReason || '流未完整结束'
             throw new Error(
-              '模型输出连续 ' +
-                MAX_OUTPUT_CONTINUATIONS +
-                ' 次被截断（' +
-                (response.stopReason || '流未完整结束') +
-                '），已保留现有进度，请再次发送“继续”恢复执行。'
+              `自动续写 ${MAX_OUTPUT_CONTINUATIONS} 次后，模型输出仍未完成（${stopReason}）。` +
+                '已保留现有进度，请发送“继续”恢复执行。'
             )
           }
 
@@ -1399,8 +1345,8 @@ Skill 使用契约：
               id: this.generateId(),
               role: 'user',
               content:
-                '[内部续跑指令] 上一段输出因长度限制或流中断而未完成。请从中断处直接继续，' +
-                '不要重复已经完成的分析或工具调用；继续推进当前任务，直到真正完成。',
+                '[内部续跑指令] 上一段输出因长度限制或流中断而未完成。请遵循用户原始要求，' +
+                '从已交付内容的末尾接着输出，并保留用户指定的格式、顺序和次数。已完成的工具操作无需重做。',
               timestamp: Date.now(),
               internal: true,
             })
@@ -1410,7 +1356,7 @@ Skill 使用契约：
 
         continuationCount = 0
 
-        if (!response.toolCalls?.length && !assistantContent.trim()) {
+        if (!response.toolCalls?.length && !assistantContent && imageSavePromises.length === 0) {
           consecutiveEmptyResponses++
           if (consecutiveEmptyResponses > MAX_EMPTY_RESPONSES) {
             throw new Error(`模型连续 ${MAX_EMPTY_RESPONSES + 1} 次返回空响应，已停止本次执行`)
@@ -1590,32 +1536,6 @@ Skill 使用契约：
           continue
         }
 
-        // 回答末尾声明了"现在运行验证"之类的动作却没有发出工具调用：
-        // 这是"说了没做就结束"的典型形态，续跑一次并强制以工具调用开头。
-        if (
-          promiseNudgeCount < MAX_PROMISE_NUDGES &&
-          hasUnfulfilledActionPromise(assistantContent)
-        ) {
-          promiseNudgeCount++
-          this.config.messages.push({
-            id: this.generateId(),
-            role: 'assistant',
-            content: assistantContent,
-            timestamp: Date.now(),
-          })
-          this.config.messages.push({
-            id: this.generateId(),
-            role: 'user',
-            content:
-              '[内部续跑] 上一段回答末尾提到了要执行的动作，但没有发出工具调用。' +
-              '请直接调用对应的工具完成它。',
-            timestamp: Date.now(),
-            internal: true,
-          })
-          forceToolChoiceOnce = true
-          continue
-        }
-
         const unfinishedTasks =
           this.config.taskManager
             ?.listTasks()
@@ -1737,7 +1657,7 @@ Skill 使用契约：
           },
           // 不传工具定义，强制模型给出文本收尾而非继续调用工具
           [],
-          { signal: this.abortController.signal }
+          { signal: this.abortController.signal, onRetry: onTransportRetry }
         )
         this.throwIfCancelled()
         finalContent = closingResponse.content

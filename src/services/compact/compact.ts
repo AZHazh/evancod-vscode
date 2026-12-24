@@ -116,7 +116,6 @@ export async function compactConversation(
   options.signal?.throwIfAborted()
   if (summaryResponse.incomplete || isOutputLimitStopReason(summaryResponse.stopReason))
     throw new Error('摘要输出被截断或流未完整结束，原始历史已保留')
-  if (summaryResponse.degenerate) throw new Error('摘要输出出现重复退化，原始历史已保留')
   if (summaryResponse.toolCalls?.length) throw new Error('摘要模型返回了工具调用，原始历史已保留')
   if (!summaryResponse.content.trim()) throw new Error('摘要模型未返回文本，原始历史已保留')
 

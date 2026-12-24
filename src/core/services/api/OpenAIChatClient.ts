@@ -126,7 +126,7 @@ export class OpenAIChatClient implements ApiClient {
           if (!data) continue
           if (data === '[DONE]') {
             receivedDone = true
-            continue
+            break
           }
 
           const chunk = JSON.parse(data)
@@ -195,6 +195,10 @@ export class OpenAIChatClient implements ApiClient {
             }
           }
         }
+        if (receivedDone) {
+          void reader.cancel().catch(() => undefined)
+          break
+        }
       }
 
       onStream('', 'end')
@@ -217,7 +221,11 @@ export class OpenAIChatClient implements ApiClient {
       }
     }
 
-    return withStreamRetry(attempt, { signal: options?.signal, hasStreamedContent: () => streamedContent })
+    return withStreamRetry(attempt, {
+      signal: options?.signal,
+      onRetry: options?.onRetry,
+      hasStreamedContent: () => streamedContent,
+    })
   }
 
   async testConnection(): Promise<boolean> {

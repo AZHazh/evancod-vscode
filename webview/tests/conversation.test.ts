@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useChatStore } from '../src/stores/chat'
 import { groupToolActivity, summarizeToolActivity } from '../src/utils/activityGrouping'
 import { groupCompletedTurns, isFinalAnswer } from '../src/utils/conversationGrouping'
+import { collectFileChangesByAnswer } from '../src/utils/fileChanges'
 import { isLocalFileReference } from '../src/utils/fileReferences'
 import { collapseLongText, isLongText, pastedTextTitle } from '../src/utils/pastedText'
 import { isClosedMermaidFence } from '../src/utils/mermaid'
@@ -103,6 +104,45 @@ test('completed turns collapse independently with frozen duration and the final 
   const restored = groupCompletedTurns(groupToolActivity(JSON.parse(before)), false)
   assert.deepEqual(restored, items)
   assert.equal(JSON.stringify(messages), before)
+})
+
+test('file summaries use successful results from the same turn, including restored and agent edits', () => {
+  function result(
+    id: string,
+    metadata: object,
+    { tool = 'edit_file', isError = false, parentToolUseId }: {
+      tool?: string; isError?: boolean; parentToolUseId?: string
+    } = {}
+  ): UIMessage[] {
+    return [
+      { id, type: 'tool_use', toolUseId: id, toolName: tool, input: {}, parentToolUseId, timestamp: 1 },
+      { id: `${id}:result`, type: 'tool_result', toolUseId: id, isError, parentToolUseId,
+        content: JSON.stringify({ success: !isError, metadata }), timestamp: 2 },
+    ]
+  }
+  const messages: UIMessage[] = [
+    ...result('earlier', { absolutePath: '/earlier.md' }),
+    { id: 'user', type: 'user_text', content: '开始', timestamp: 3 },
+    ...result('create', { absolutePath: 'D:\\Elsewhere\\one.ts', action: 'created',
+      lineChanges: { added: 3, removed: 0, line: 1 } }, { tool: 'write_file' }),
+    { id: 'steering', type: 'user_text', content: '继续', timestamp: 5, steering: true },
+    ...result('agent-edit', { absolutePath: 'd:/Elsewhere/one.ts',
+      lineChanges: { added: 2, removed: 1, line: 8 } }, { parentToolUseId: 'agent' }),
+    ...result('failed', { absolutePath: '/failed.md' }, { isError: true }),
+    ...result('unchanged', { absolutePath: '/same.ts', changed: false }, { tool: 'write_file' }),
+    ...result('read', { absolutePath: '/read.md' }, { tool: 'read_file' }),
+    ...result('legacy-edit', { absolutePath: '/somewhere/two.md' }),
+    { id: 'final', type: 'assistant_text', content: '完成', timestamp: 12, phase: 'final' },
+    { id: 'next-user', type: 'user_text', content: '下一轮', timestamp: 13 },
+    { id: 'next-final', type: 'assistant_text', content: '完成', timestamp: 14, phase: 'final' },
+  ]
+  const summaries = collectFileChangesByAnswer(
+    JSON.parse(JSON.stringify(messages)), new Set(['final', 'next-final'])
+  )
+  assert.deepEqual([...summaries], [['final', [
+    { path: 'd:/Elsewhere/one.ts', kind: 'created', line: 8, counts: { added: 5, removed: 1 } },
+    { path: '/somewhere/two.md', kind: 'edited' },
+  ]]])
 })
 
 test('a new streaming or interrupted turn stays visible while completed history stays collapsed', () => {
@@ -242,6 +282,42 @@ test('interrupted responses never appear as final and discarded drafts stay remo
   assert.deepEqual(store.uiMessages.map(message => message.id), ['partial'])
   assert.equal((store.uiMessages[0] as any).status, 'interrupted')
   assert.equal((store.uiMessages[0] as any).phase, 'commentary')
+})
+
+test('retry keeps queued text and displays a notice before the next attempt', () => {
+  emit({ type: 'content_delta', itemId: 'partial', text: '已经收到的正文' })
+  const notice = {
+    type: 'stream_retry' as const,
+    id: 'retry',
+    message: '检测到重复，开始重试',
+    timestamp: 2,
+  }
+  emit(notice)
+  assert.equal(store.chatState, 'thinking')
+  const partial = store.uiMessages[0]
+  assert.equal(partial.type, 'assistant_text')
+  assert.equal(partial.status, 'interrupted')
+  assert.equal(partial.content, '已经收到的正文')
+
+  send('chat.messages.update', { session: session('one', [...store.uiMessages]) })
+  emit({ type: 'content_delta', itemId: 'final', text: '完整结果' })
+  emit(notice)
+  emit({ type: 'message_complete', completed: true })
+  assert.deepEqual(store.uiMessages.map(message => message.id), ['partial', 'retry', 'final'])
+  assert.equal(store.uiMessages[1].type === 'stream_retry' && store.uiMessages[1].message, notice.message)
+  assert.equal(store.uiMessages[2].type === 'assistant_text' && store.uiMessages[2].phase, 'final')
+  assert.equal(store.chatState, 'idle')
+})
+
+test('finalizes whitespace-only output without losing the original characters', () => {
+  const text = ' \n \t '
+  emit({ type: 'content_delta', itemId: 'whitespace', text })
+  emit({ type: 'message_complete', completed: true })
+
+  const answer = store.uiMessages[0]
+  assert.equal(answer.type, 'assistant_text')
+  assert.equal(answer.content, text)
+  assert.equal(answer.status, 'complete')
 })
 
 test('same-session refresh does not duplicate streamed text or lose stable expansion state', () => {

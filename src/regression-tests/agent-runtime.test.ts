@@ -768,6 +768,64 @@ describe('Agent runtime regression invariants', () => {
     assert.equal(response.incomplete, false)
   })
 
+  it('finishes Chat on DONE even if the server keeps the HTTP stream open', { timeout: 2000 }, async () => {
+    let cancelled = false
+    globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        const delta = { choices: [{ delta: { content: '结果' }, finish_reason: 'stop' }] }
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(delta)}\n\ndata: [DONE]\n\n`))
+      },
+      cancel() { cancelled = true },
+    }))
+    const client = new OpenAIChatClient({
+      provider: { apiKey: 'test', baseUrl: 'https://stream.test' } as Provider,
+      model: 'test',
+    })
+
+    const response = await client.sendMessageStream([], () => undefined)
+
+    assert.equal(response.content, '结果')
+    assert.equal(response.incomplete, false)
+    assert.equal(cancelled, true)
+  })
+
+  for (const [terminal, status] of [
+    ['response.completed', 'completed'],
+    ['response.incomplete', 'incomplete'],
+    ['response.done', 'completed'],
+    ['response.done', 'incomplete'],
+  ]) {
+    const incomplete = status === 'incomplete'
+    it(`finishes Responses on ${terminal} (${status}) before HTTP EOF`, { timeout: 2000 }, async () => {
+      let cancelled = false
+      globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          const events = [
+            { type: 'response.output_text.delta', delta: '结果' },
+            { type: terminal, response: {
+              status,
+              incomplete_details: incomplete ? { reason: 'max_output_tokens' } : undefined,
+            } },
+          ]
+          const sse = events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('')
+          controller.enqueue(new TextEncoder().encode(sse))
+        },
+        cancel() { cancelled = true },
+      }))
+      const client = new OpenAIResponsesClient({
+        provider: { apiKey: 'test', baseUrl: 'https://stream.test' } as Provider,
+        model: 'test',
+      })
+
+      const response = await client.sendMessageStream([], () => undefined)
+
+      assert.equal(response.content, '结果')
+      assert.equal(response.incomplete, incomplete)
+      assert.equal(response.stopReason, incomplete ? 'max_output_tokens' : 'completed')
+      assert.equal(cancelled, true)
+    })
+  }
+
   it('does not replay a Chat stream after reasoning has already been displayed', async () => {
     let requests = 0
     globalThis.fetch = async () => {
@@ -939,12 +997,15 @@ describe('Agent runtime regression invariants', () => {
     }
     const client = new OpenAIResponsesClient({ provider, model: 'gpt-5' })
     const controller = new AbortController()
+    const retries: number[][] = []
     const request = client.sendMessageStream([], () => undefined, [], {
       signal: controller.signal,
+      onRetry: (attempt, maxAttempts) => retries.push([attempt, maxAttempts]),
     })
 
     await fetchStarted
     await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(retries, [[1, 3]])
     controller.abort()
 
     let timeout: NodeJS.Timeout | undefined

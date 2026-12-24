@@ -181,6 +181,7 @@ export class CopyFileTool extends Tool {
       return this.createSuccessResult(message, {
         source: args.source,
         destination: args.destination,
+        absolutePath: destPath,
         type: isDirectory ? 'directory' : 'file',
       })
     } catch (error) {

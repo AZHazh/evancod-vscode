@@ -190,6 +190,7 @@ export class DeleteFileTool extends Tool {
 
       return this.createSuccessResult(message, {
         path: args.path,
+        absolutePath,
         type: isDirectory ? 'directory' : 'file',
       })
     } catch (error) {

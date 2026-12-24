@@ -10,8 +10,10 @@ import TurnActivityGroup from './TurnActivityGroup.vue'
 import { groupToolActivity, type ActivityItem } from '@/utils/activityGrouping'
 import {
   groupCompletedTurns,
+  isFinalAnswer,
   type TurnActivityGroup as TurnGroup,
 } from '@/utils/conversationGrouping'
+import { collectFileChangesByAnswer } from '@/utils/fileChanges'
 
 const chatStore = useChatStore()
 const listRef = ref<HTMLElement>()
@@ -164,6 +166,12 @@ const conversationItems = computed(() => {
   })
   for (const id of turnCache.keys()) if (!ids.has(id)) turnCache.delete(id)
   return projected
+})
+const fileChangesByAnswer = computed(() => {
+  const finalAnswerIds = new Set(conversationItems.value.flatMap(item =>
+    item.type !== 'turn_activity_group' && isFinalAnswer(item) ? [item.id] : []
+  ))
+  return collectFileChangesByAnswer(messages.value, finalAnswerIds)
 })
 const showThinkingIndicator = computed(() => {
   // 如果消息列表中已有活跃的 thinking 块，不显示底部指示器（避免重复）
@@ -382,7 +390,7 @@ onBeforeUnmount(() => {
         >
           <TurnActivityGroup v-if="item.type === 'turn_activity_group'" :group="item" />
           <ToolActivityGroup v-else-if="item.type === 'tool_activity_group'" :group="item" />
-          <MessageItem v-else :message="item" />
+          <MessageItem v-else :message="item" :file-changes="fileChangesByAnswer.get(item.id)" />
         </div>
         <div v-if="showThinkingIndicator" class="chat-list__row">
           <div class="streaming-indicator">

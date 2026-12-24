@@ -237,6 +237,7 @@ export class AnthropicClient implements ApiClient {
 
     return withStreamRetry(attempt, {
       signal: options?.signal,
+      onRetry: options?.onRetry,
       hasStreamedContent: () => streamedContent,
     })
   }

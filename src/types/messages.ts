@@ -38,6 +38,7 @@ export type AgentServerEvent =
     }
   | { type: 'content_delta'; text?: string; toolInput?: string; itemId?: string }
   | { type: 'content_discard'; itemId?: string }
+  | { type: 'stream_retry'; message: string; id?: string; timestamp?: number }
   | {
       type: 'tool_use_complete'
       toolName: string
@@ -358,7 +359,7 @@ export type WebviewToExtensionMessage =
     }
   | {
       type: 'file.open'
-      data: { path: string; line?: number }
+      data: { path: string; line?: number; literal?: boolean }
     }
   | {
       type: 'text.preview'

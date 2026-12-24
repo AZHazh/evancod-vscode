@@ -450,7 +450,7 @@ export class WebviewManager implements vscode.WebviewViewProvider {
               break
 
             case 'file.open':
-              await this.handleFileOpen(message.data?.path, message.data?.line)
+              await this.handleFileOpen(message.data?.path, message.data?.line, message.data?.literal)
               break
             case 'text.preview':
               await this.handleTextPreview(message.data?.text)
@@ -1396,21 +1396,32 @@ systemPrompt 必须明确角色、输入、输出、工作步骤、验证要求�
     }
   }
 
-  private async handleFileOpen(filePath?: string, lineNumber?: number): Promise<void> {
-    if (!filePath) return
+  private async handleFileOpen(
+    filePath?: string,
+    lineNumber?: number,
+    literal?: boolean
+  ): Promise<void> {
+    if (typeof filePath !== 'string' || !filePath) return
     const workDir = this.chatService.getCurrentSession()?.workDir
     const baseDir = workDir || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd()
     try {
-      const reference = parseFileReference(filePath)
+      const reference = literal ? { path: filePath } : parseFileReference(filePath)
       const expandedPath = reference.path.replace(/^~(?=[/\\]|$)/, os.homedir())
-      const uri = await this.resolveFileUri(expandedPath, baseDir)
+      const uri = literal
+        ? vscode.Uri.file(path.resolve(baseDir, filePath))
+        : await this.resolveFileUri(expandedPath, baseDir)
       const stat = await vscode.workspace.fs.stat(uri)
       if (stat.type & vscode.FileType.Directory) {
         await vscode.commands.executeCommand('revealInExplorer', uri)
         return
       }
-      const document = await vscode.workspace.openTextDocument(uri)
       const targetLine = lineNumber ?? reference.line
+      const viewColumn = vscode.window.activeTextEditor?.viewColumn || vscode.ViewColumn.One
+      if (literal && !targetLine) {
+        await vscode.commands.executeCommand('vscode.open', uri, { preview: false, viewColumn })
+        return
+      }
+      const document = await vscode.workspace.openTextDocument(uri)
       const position = targetLine && Number.isFinite(targetLine)
         ? document.validatePosition(new vscode.Position(
             Math.max(targetLine - 1, 0), Math.max((reference.column || 1) - 1, 0)
@@ -1424,12 +1435,14 @@ systemPrompt 必须明确角色、输入、输出、工作步骤、验证要求�
       const selection = position && end ? new vscode.Range(position, end) : undefined
       const editor = await vscode.window.showTextDocument(document, {
         preview: false,
-        viewColumn: vscode.window.activeTextEditor?.viewColumn || vscode.ViewColumn.One,
+        viewColumn,
         selection,
       })
       if (selection) editor.revealRange(selection)
       // Explorer 中无法显示的文件仍可以正常在编辑器打开。
-      await vscode.commands.executeCommand('revealInExplorer', uri).then(undefined, () => undefined)
+      if (!literal) {
+        await vscode.commands.executeCommand('revealInExplorer', uri).then(undefined, () => undefined)
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : '无法打开文件'
       vscode.window.showWarningMessage(`打开文件失败: ${message}`)

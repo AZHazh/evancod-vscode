@@ -222,6 +222,7 @@ export class NotebookEditTool extends Tool {
 
       return this.createSuccessResult(result, {
         filePath: args.filePath,
+        absolutePath: fileUri.fsPath,
         action: args.action,
         index: args.index,
         cellCount: notebookData.cells.length

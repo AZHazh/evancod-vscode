@@ -52,12 +52,11 @@ export interface ApiClientResponse {
   stopReason?: string
   /** 输出被限长截断，或流在明确完成事件之前结束。 */
   incomplete?: boolean
-  /** 引擎检测到输出退化为复读并主动中止了请求；内容已丢弃。 */
-  degenerate?: boolean
 }
 
 export interface ApiClientOptions {
   signal?: AbortSignal
+  onRetry?: (attempt: number, maxAttempts: number) => void
   /** 强制模型返回工具调用；计划模式在审批前使用。 */
   toolChoice?: 'required' | 'none'
   /** 原生生图事件回调（目前仅 OpenAI Responses 路径产生） */
@@ -203,7 +202,7 @@ export function isOutputLimitStopReason(reason?: string): boolean {
  */
 export async function withStreamRetry(
   attempt: () => Promise<ApiClientResponse>,
-  opts: { signal?: AbortSignal; hasStreamedContent: () => boolean }
+  opts: Pick<ApiClientOptions, 'signal' | 'onRetry'> & { hasStreamedContent: () => boolean }
 ): Promise<ApiClientResponse> {
   let lastError: unknown
 
@@ -228,6 +227,7 @@ export async function withStreamRetry(
         `[StreamRetry] 流式请求失败（第 ${i + 1}/${STREAM_MAX_RETRIES} 次），${delay}ms 后重试：`,
         error instanceof Error ? error.message : error
       )
+      opts.onRetry?.(i + 1, STREAM_MAX_RETRIES)
       await sleep(delay, opts.signal)
     }
   }

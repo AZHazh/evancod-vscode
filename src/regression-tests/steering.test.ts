@@ -45,6 +45,99 @@ function fixture(sendMessageStream: (...args: any[]) => Promise<any>, maxIterati
   return { engine, events }
 }
 
+test('delivers literal output without aborting or inferring tool use from its wording', async () => {
+  const paragraph = '货架编号。'.repeat(120)
+  const shelf = { shelfCode: 'A', shelfTypeId: '', shelfGroupIdList: [], crossCode: '1' }
+  const examples = [
+    { request: `原样输出这段文字四次\n${paragraph}`, output: paragraph.repeat(4) },
+    { request: `原样输出这段文字五次\n${paragraph}`, output: paragraph.repeat(5) },
+    { request: '原样输出“现在运行测试。”五次', output: '现在运行测试。'.repeat(5) },
+    { request: '只输出字段名“说明：”', output: '说明：' },
+    { request: '输出一千个 ABC', output: 'ABC'.repeat(1000) },
+    { request: '用 JSON 返回 62 条相同的货架记录', output: JSON.stringify({
+      shelfList: Array.from({ length: 62 }, () => shelf),
+    }) },
+    { request: '用 JSON 返回编号不同的 62 条货架记录', output: JSON.stringify({
+      shelfList: Array.from({ length: 62 }, (_, i) => ({ ...shelf, shelfCode: `Shelf-${i}` })),
+    }) },
+    { request: '原样输出连续的空格', output: ' '.repeat(2500) },
+    { request: '给出结论', output: '正常结果。', thinking: '检查结果。'.repeat(450) },
+  ]
+
+  for (const { request, output, thinking } of examples) {
+    let attempts = 0
+    const { engine, events } = fixture(async (_messages, stream, _tools, options) => {
+      attempts++
+      assert.equal(options.toolChoice, undefined)
+      stream('', 'start')
+      if (thinking) stream(thinking, 'thinking')
+      for (let offset = 0; offset < output.length; offset += 32) {
+        stream(output.slice(offset, offset + 32), 'delta')
+      }
+      assert.equal(options.signal.aborted, false)
+      return { content: output, stopReason: 'stop' }
+    })
+
+    assert.equal((await engine.query(request)).content, output)
+    assert.equal(attempts, 1)
+    assert.equal(engine.getLastTerminationReason(), 'model_completed')
+    const text = events.flatMap(event => event.type === 'content_delta' ? [event.text] : [])
+    const reasoning = events.flatMap(event => event.type === 'thinking' ? [event.text] : [])
+    assert.equal(text.join(''), output)
+    assert.equal(reasoning.join(''), thinking || '')
+    assert.ok(!events.some(event => event.type === 'stream_retry' || event.type === 'content_discard'))
+  }
+})
+
+test('continues deliberate repetition only after the provider reports truncation', async () => {
+  const first = 'ABC'.repeat(800)
+  const rest = 'ABC'.repeat(200)
+  let attempts = 0
+  const { engine, events } = fixture(async (messages, stream) => {
+    attempts++
+    const truncated = attempts === 1
+    const content = truncated ? first : rest
+    if (!truncated) {
+      const previous = messages.find((message: Message) => message.role === 'assistant')
+      assert.equal(previous?.content, first)
+    }
+    stream('', 'start')
+    stream(content, 'delta')
+    return { content, incomplete: truncated, stopReason: truncated ? 'length' : 'stop' }
+  })
+
+  await engine.query('原样输出一千个 ABC')
+
+  assert.equal(attempts, 2)
+  assert.equal(engine.getLastTerminationReason(), 'model_completed')
+  const parts = events.flatMap(event => event.type === 'content_delta' ? [event.text] : [])
+  assert.equal(parts.join(''), first + rest)
+  assert.ok(!events.some(event => event.type === 'stream_retry' || event.type === 'content_discard'))
+})
+
+test('bounds automatic continuation on provider truncation while retaining every partial response', async () => {
+  const partial = 'ABC'.repeat(800)
+  let attempts = 0
+  const { engine, events } = fixture(async (_messages, stream, _tools, options) => {
+    attempts++
+    stream('', 'start')
+    stream(partial, 'delta')
+    assert.equal(options.signal.aborted, false)
+    return { content: partial, incomplete: true, stopReason: 'length' }
+  })
+
+  await assert.rejects(engine.query('输出很长的重复文本'), /已保留现有进度/)
+  assert.equal(attempts, 4)
+  assert.equal(engine.getLastTerminationReason(), 'output_limit')
+  assert.deepEqual(
+    engine.getMessages().filter((message: Message) => message.role === 'assistant')
+      .map((message: Message) => message.content),
+    Array.from({ length: attempts }, () => partial)
+  )
+  const parts = events.flatMap(event => event.type === 'content_delta' ? [event.text] : [])
+  assert.equal(parts.join(''), partial.repeat(attempts))
+})
+
 test('progress reminders remain hidden and preserve tools, iteration limits and completion', async () => {
   for (const enabled of [true, false]) {
     const requests: Message[][] = []

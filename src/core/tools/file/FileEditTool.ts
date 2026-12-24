@@ -26,6 +26,7 @@
 import { Tool, type ToolDefinition, type ToolResult } from '../base/Tool'
 import { IFileSystemAdapter } from '../../../adapters/FileSystemAdapter'
 import * as path from 'path'
+import { getLineChanges } from './lineChanges'
 
 /**
  * FileEditTool 参数
@@ -210,6 +211,7 @@ export class FileEditTool extends Tool {
         replaceCount,
         oldLength: originalContent.length,
         newLength: newContent.length,
+        lineChanges: getLineChanges(normalizedContent, normalizedResult),
       })
     } catch (error) {
       // 文件不存在时给出友好提示（readFile 抛出的 ENOENT 会包在错误信息里）
