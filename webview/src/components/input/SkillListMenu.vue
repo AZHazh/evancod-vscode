@@ -40,7 +40,7 @@ watch(visibleSkills, () => {
     >
       <div class="skill-row__head">
         <strong>{{ skill.name }}</strong>
-        <small class="origin">{{ skill.source === 'workspace' ? '工作区' : '全局' }}</small>
+        <small class="origin">{{ { builtin: '内置', global: '全局', workspace: '工作区' }[skill.source] }}</small>
       </div>
       <span>{{ skill.description || '无描述' }}</span>
     </button>

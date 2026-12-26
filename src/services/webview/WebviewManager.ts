@@ -27,7 +27,7 @@ import { ProviderService } from '../provider/ProviderService'
 import { TaskManager } from '../task/TaskManager'
 import { PlanModeManager } from '../plan/PlanModeManager'
 import { AgentCoordinator } from '../agent/AgentCoordinator'
-import type { AgentServerEvent } from '../../types/messages'
+import type { AgentServerEvent, VerificationImageRequest } from '../../types/messages'
 import { performanceLog } from '../../utils/performanceLogger'
 import { PermissionResponseCache, type PermissionResponseData } from './PermissionResponseCache'
 import type { ToolProfileScope, ToolProfileService } from '../tools/ToolProfileService'
@@ -588,6 +588,10 @@ export class WebviewManager implements vscode.WebviewViewProvider {
               await this.handleBashCancel(message.data)
               break
 
+            case 'verification.image.request':
+              await this.handleVerificationImageRequest(message.data)
+              break
+
             case 'image.save':
               await this.handleImageSave(message.data)
               break
@@ -957,6 +961,16 @@ systemPrompt 必须明确角色、输入、输出、工作步骤、验证要求�
    * 处理生成图片的“下载/保存”：弹出系统保存对话框，将工作区中的图片
    * 复制到用户选择的位置；若源文件缺失则用 base64 兜底写出。
    */
+  private async handleVerificationImageRequest(data: VerificationImageRequest): Promise<void> {
+    if (!data || typeof data.requestId !== 'string' || typeof data.imageId !== 'string' ||
+      typeof data.sessionId !== 'string' || !['thumbnail', 'original'].includes(data.size)) return
+    if (this.chatService.getCurrentSession()?.id !== data.sessionId) return
+    const { sessionId, imageId, requestId, size } = data
+    const base64 = await this.chatService.readVerificationScreenshot(sessionId, imageId, size)
+    if (this.chatService.getCurrentSession()?.id !== sessionId) return
+    this.postMessage({ type: 'verification.image.response', data: { sessionId, imageId, requestId, size, base64 } })
+  }
+
   private async handleImageSave(data: {
     path?: string
     name?: string
@@ -1566,6 +1580,11 @@ systemPrompt 必须明确角色、输入、输出、工作步骤、验证要求�
       type: 'agent.event',
       data: sessionId ? { ...event, sessionId } : event,
     })
+  }
+
+  sendSubAgentToolEvent(event: AgentServerEvent, sessionId?: string): void {
+    const recorded = sessionId ? this.chatService.recordSubAgentToolEvent(sessionId, event) : event
+    this.sendAgentEvent(recorded, sessionId)
   }
 
   /**

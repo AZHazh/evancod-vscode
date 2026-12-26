@@ -22,10 +22,19 @@ import type {
   TaskItem,
   AgentTaskNotification,
   GeneratedImageRef,
+  ScreenshotRef,
   ToolOutcome,
+  WorkspaceFileChange,
 } from './index'
 
 export type BashStatus = 'running' | 'completed' | 'error' | 'timeout' | 'cancelled'
+
+export interface VerificationImageRequest {
+  sessionId: string
+  imageId: string
+  requestId: string
+  size: 'thumbnail' | 'original'
+}
 
 export type AgentServerEvent =
   | { type: 'user_input'; message: Message }
@@ -48,12 +57,14 @@ export type AgentServerEvent =
     }
   | {
       type: 'tool_result'
+      screenshots?: ScreenshotRef[]
       toolUseId: string
       content: unknown
       isError: boolean
       outcome?: ToolOutcome
       parentToolUseId?: string
     }
+  | { type: 'tool_file_changes'; toolUseId: string; changes: WorkspaceFileChange[] }
   | {
       type: 'permission_request'
       requestId: string
@@ -167,6 +178,7 @@ export interface SessionAgentRuntimeSnapshot {
  * 这些消息由 Extension 发送，Webview 接收
  */
 export type ExtensionToWebviewMessage =
+  | { type: 'verification.image.response'; data: VerificationImageRequest & { base64?: string } }
   | {
       type: 'chat.send.rejected'
       data: { sessionId?: string; messageId?: string; message: string; running: boolean }
@@ -303,6 +315,7 @@ export type ExtensionToWebviewMessage =
  * 这些消息由 Webview 发送，Extension 接收
  */
 export type WebviewToExtensionMessage =
+  | { type: 'verification.image.request'; data: VerificationImageRequest }
   | { type: 'image.save'; data: { path?: string; name?: string; base64?: string; mime?: string } }
   // === 初始化 ===
   | {

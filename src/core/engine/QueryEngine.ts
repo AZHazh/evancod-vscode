@@ -53,7 +53,7 @@ import {
 import { Tool, BashTool } from '../tools'
 import { VSCodeFileSystemAdapter } from '../../adapters/FileSystemAdapter'
 import { MCPConnectionManager } from '../../services/mcp/MCPConnectionManager'
-import { SkillManager } from '../../services/skill/SkillManager'
+import { SKILL_SOURCE_LABEL, SkillManager } from '../../services/skill/SkillManager'
 import { MemoryManager } from '../../services/memory/MemoryManager'
 import { ToolExecutor } from '../tools/execution/ToolExecutor'
 import { ToolOrchestrator, type RunToolsOutcome } from '../tools/execution/ToolOrchestrator'
@@ -73,6 +73,10 @@ import type { ToolRegistrySnapshot } from '../tools/registry/ToolRegistry'
 import type { ToolCapability, ToolSource } from '../tools/registry/ToolRegistry'
 import { RuntimeProfileResolver } from './RuntimeProfileResolver'
 import { ProgressObserver } from './progress/ProgressObserver'
+import type { BrowserManager } from '../tools/browser/BrowserManager'
+import { browserInputForDisplay } from '../tools/browser/BrowserInput'
+import { ScreenshotStorage } from '../tools/browser/ScreenshotStorage'
+import { isUnsupportedImageInput, prepareScreenshotVision, supportsScreenshotVision } from '../tools/browser/ScreenshotVision'
 
 /**
  * QueryEngine 配置
@@ -201,6 +205,8 @@ export interface QueryEngineConfig {
   compactKeepRecentMessages?: number
   compactRetainTokens?: number
   toolResultStorageRoot?: string
+  browserManager?: BrowserManager
+  frontendVerificationMode?: 'auto' | 'always' | 'off'
   compactUserMessageTokens?: number
   buildRuntimeContext?: () => Message[]
   onCompaction?: (record: CompactionRecord) => Promise<void>
@@ -444,8 +450,8 @@ export class QueryEngine {
     this.config = config
     this.visualContextBuilder = new VisualContextBuilder(config.provider, config.model)
     this.closeDanglingToolCalls()
-    this.initializeApiClient()
     this.initializeTools()
+    this.initializeApiClient()
   }
 
   /**
@@ -466,6 +472,8 @@ export class QueryEngine {
     const instantiated = snapshot.instantiate({
       sessionId: this.config.sessionId,
       toolResultArchiveDirectory: this.getToolResultArchiveDirectory(),
+      browserManager: this.config.readOnly ? undefined : this.config.browserManager,
+      browserTask: this,
       cwd: this.config.cwd,
       provider: this.config.provider,
       model: this.config.model,
@@ -670,9 +678,47 @@ export class QueryEngine {
 
 对于随意的问候、确认或其他不传递实质性信息或结构化结果的一次性对话消息，自然地回复，不使用节标题或项目符号格式。
 
-${planModeNotice}${this.buildSkillCatalog()}${
+${planModeNotice}${this.buildFrontendVerificationPrompt()}${this.buildSkillCatalog()}${
       injectedPrompt ? `\n\n当前角色与附加约束：\n${injectedPrompt}` : ''
     }`
+  }
+
+  private canVerifyFrontend(): boolean {
+    return this.tools.some(tool => tool.name === 'browser_verify') && (
+      this.config.permissionMode !== 'plan' ||
+      Boolean(this.config.planModeManager?.isToolAllowedInPlanMode('browser_verify', this.config.sessionId))
+    )
+  }
+
+  private getAvailableToolDefinitions() {
+    return this.tools.filter(tool => tool.name !== 'browser_verify' || this.canVerifyFrontend())
+      .map(tool => tool.getDefinition())
+  }
+
+  private buildFrontendVerificationPrompt(): string {
+    if (!this.canVerifyFrontend()) return ''
+    const mode = this.config.frontendVerificationMode || 'auto'
+    const judgment =
+      '结合用户目标、实际改动和已有证据，判断哪个用户可见结果还值得确认。' +
+      '如果打开页面可能改变你的结论，主动用 browser_verify 检查最有价值的场景。' +
+      '例如，页面迁移时可以从旧版挑一个容易漏掉的联动、回显或异常状态，在新版走一遍，发现差异就修复并复验。' +
+      '如果现有证据已经能回答用户的问题，可以直接结束验证。'
+    const modeRule = {
+      auto: judgment + '局部字号、颜色和文案等结果可直接确定的微调，通常只检查相关代码。',
+      always: '涉及可见界面改动至少检查实际渲染。' + judgment,
+      off: '只在用户本轮明确要求浏览器验证或截图时使用。',
+    }[mode]
+    const skill = mode !== 'off' && this.tools.some(tool => tool.name === 'skill')
+      ? '遇到白屏、宿主依赖或需要脚本示例时可查阅 frontend-verification 技能。' : ''
+    const scripting = this.tools.some(tool => tool.name === 'bash')
+      ? '如真实联调受阻，仍可用 browser_verify 的 prepareScript 获取临时目录和 Playwright 路径，通过 bash 编写并运行隔离的本地预览，用真实组件、项目样式和模拟数据验证布局，按需用 importScreenshots 回传脱敏截图。'
+      : ''
+    return `\n\n前端验证模式 ${mode}。${modeRule}纯后端、只读问答、方案讨论或用户要求跳过时，跳过自动验证。` +
+      '用户明确要求截图时检查渲染，要求操作验证时执行关键路径。用户要求无截图时省略 screenshot 且设 captureOnFailure=false。' +
+      `复用本地开发服务，核对路由模式和入口。用独有控件或数据行确认目标已渲染，再按需截图。${skill}` +
+      '白屏时从 inspect、路由、控制台和网络定位原因。单个 404 不能确定后端未启动。' +
+      scripting + '区分模拟预览与真实联调，组件单测不能证明视觉效果。说明仍有阻塞的场景。' +
+      '修复后只复验受影响的场景，说明程序断言、实际视觉判断与未验证项。'
   }
 
   /**
@@ -690,11 +736,12 @@ ${planModeNotice}${this.buildSkillCatalog()}${
     const skillManager = this.config.skillManager
     if (!skillManager) return ''
 
-    const skills = skillManager.listEnabledSkills()
+    const skills = skillManager.listEnabledSkills().filter(skill => skill.metadata.name !== 'frontend-verification' ||
+      (this.config.frontendVerificationMode !== 'off' && this.canVerifyFrontend()))
     if (skills.length === 0) return ''
 
     const lines = skills.map(skill => {
-      const origin = skill.source === 'workspace' ? '工作区' : '全局'
+      const origin = SKILL_SOURCE_LABEL[skill.source]
       return `- ${skill.metadata.name}（${origin}）：${skill.metadata.description || '无描述'}`
     })
 
@@ -978,6 +1025,8 @@ Skill 使用契约：
       }
       let taskCompletionReviewRequested = false
       let contextRecoveryAttempted = false
+      const pendingScreenshotMessages = new Set<string>()
+      let screenshotVisionSupported = supportsScreenshotVision(this.config.provider, this.config.model)
       let taskWorkflowActive =
         isExplicitContinuationRequest(content) &&
         (this.config.taskManager
@@ -992,6 +1041,8 @@ Skill 使用契约：
       const enqueueTaskCompletionReview = () => {
         taskCompletionReviewRequested = true
         taskContinuationCount++
+        const canVerifyFrontend = this.canVerifyFrontend()
+        const mayUseBrowser = canVerifyFrontend && this.config.frontendVerificationMode !== 'off'
         this.config.messages.push({
           id: this.generateId(),
           role: 'user',
@@ -1002,7 +1053,12 @@ Skill 使用契约：
             '按改动类型选择最小且充分的验证：纯文档或报告只核对内容、路径和差异；' +
             '代码、配置或样式改动运行受影响范围内的检查；' +
             '仅在构建发布链路、跨模块公共契约受影响或用户明确要求时运行全量构建/打包。\n' +
-            '接下来的回复以工具调用开始，二选一：\n' +
+            (mayUseBrowser
+              ? '对照用户目标，判断是否有关键页面状态缺少证据。按当前模式需要取证时，可以先调用 browser_verify。白屏或仅有组件测试时，考虑能否用独立预览补充视觉证据，再作复核结论。\n'
+              : canVerifyFrontend
+                ? '只在用户本轮明确要求浏览器验证或截图时，才在复核中调用 browser_verify。\n'
+                : '') +
+            '证据齐备后按情况调用任务工具：\n' +
             'A. 发现未满足的要求：调用 task_update 将对应任务设为 in_progress，然后直接修复并验证。\n' +
             'B. 全部满足：对 completion.state=reviewing 的任务调用 task_update completed（省略 completionEvidence 自动沿用已存证据），' +
             '该工具调用即完成复核，无需等待额外系统复核器；已 passed 的任务不再提交。' +
@@ -1088,7 +1144,7 @@ Skill 使用契约：
           messageCount: this.config.messages.length,
         })
 
-        const toolDefinitions = this.tools.map(tool => tool.getDefinition())
+        const toolDefinitions = this.getAvailableToolDefinitions()
         let requestMessages = this.buildRequestMessages(toolDefinitions)
         let requestBudget = this.assessRequestBudget(requestMessages, toolDefinitions)
         this.emitContextUsage(totalUsage, requestBudget)
@@ -1121,6 +1177,16 @@ Skill 使用契约：
               data: { message: `上下文压缩失败：${compactionErrorMessage(error)}`, success: false },
             })
           }
+        }
+
+        const screenshotVision = pendingScreenshotMessages.size ? await prepareScreenshotVision(
+          requestMessages, pendingScreenshotMessages, new ScreenshotStorage(this.getToolResultArchiveDirectory()),
+          Math.max(0, Math.floor((requestBudget.effectiveWindow * 0.9 - requestBudget.estimatedTokens) / 3)),
+          screenshotVisionSupported, this.abortController.signal
+        ) : { messages: requestMessages, sent: [] }
+        if (screenshotVision.messages !== requestMessages) {
+          requestMessages = screenshotVision.messages
+          requestBudget = this.assessRequestBudget(requestMessages, toolDefinitions)
         }
 
         if (this.config.verbose) {
@@ -1215,6 +1281,12 @@ Skill 使用契约：
           if (this.pendingUserInputs.length && !this.abortController.signal.aborted) {
             response = { content: streamedContent }
           } else {
+            if (screenshotVision.sent.length && !streamedContent && isUnsupportedImageInput(error) && !requestController.signal.aborted) {
+              screenshotVisionSupported = false
+              performanceLog('browser.vision_fallback', { count: screenshotVision.sent.length })
+              iteration--
+              continue
+            }
             if (
               isContextWindowError(error) &&
               !contextRecoveryAttempted &&
@@ -1250,6 +1322,11 @@ Skill 使用契约：
         } finally {
           this.activeModelRequest = undefined
           this.abortController.signal.removeEventListener('abort', abortRequest)
+        }
+
+        if (!requestController.signal.aborted && pendingScreenshotMessages.size) {
+          performanceLog('browser.vision_sent', { imageIds: screenshotVision.sent, count: screenshotVision.sent.length })
+          pendingScreenshotMessages.clear()
         }
         const responseBytes =
           Buffer.byteLength(response.content || '', 'utf8') +
@@ -1417,7 +1494,9 @@ Skill 使用契约：
             role: 'assistant',
             content: assistantContent,
             timestamp: Date.now(),
-            toolCalls: assistantToolCalls,
+            toolCalls: assistantToolCalls.map(call => call.name === 'browser_verify'
+              ? { ...call, input: browserInputForDisplay(call.input) }
+              : call),
           })
 
           this.throwIfCancelled()
@@ -1442,13 +1521,16 @@ Skill 使用契约：
           this.throwIfCancelled()
           for (const result of toolResults) {
             this.throwIfCancelled()
+            const id = this.generateId()
+            if (result.screenshots?.length) pendingScreenshotMessages.add(id)
             this.config.messages.push({
-              id: this.generateId(),
+              id,
               role: 'tool',
               content: result.content,
               timestamp: Date.now(),
               toolCallId: result.toolCallId,
               toolName: result.toolName,
+              screenshots: result.screenshots,
               // 工具结果的结构化 blocks（如图片 vision block）必须一起保留，
               // 否则 ToolExecutor 构造的图片块在回灌时被丢弃，模型看不到图片。
               contentBlocks: result.contentBlocks as ContentBlock[] | undefined,
@@ -1469,6 +1551,7 @@ Skill 使用契约：
           ) {
             planExecutionRequired = true
             planToolUseRetryCount = 0
+            if (this.canVerifyFrontend()) this.initializeApiClient()
           }
 
           if (
@@ -1769,7 +1852,12 @@ Skill 使用契约：
             : new Error('任务已结束，追加消息未执行，请重新发送。')
         )
       }
+      await this.releaseBrowserTask()
     }
+  }
+
+  async releaseBrowserTask(): Promise<void> {
+    await this.config.browserManager?.release(this)
   }
 
   /**
@@ -1950,7 +2038,7 @@ Skill 使用契约：
    * 已发送的快照随真实历史持久化；后续只追加变化，避免改写请求前缀。
    */
   private buildRequestMessages(
-    toolDefinitions = this.tools.map(tool => tool.getDefinition())
+    toolDefinitions = this.getAvailableToolDefinitions()
   ): Message[] {
     this.config.messages = appendRuntimeContext(this.config.messages, this.buildRuntimeContextMessages())
     return this.prepareRequestMessages(
@@ -1970,7 +2058,7 @@ Skill 使用契约：
 
   private assessRequestBudget(
     messages: Message[],
-    toolDefinitions = this.tools.map(tool => tool.getDefinition())
+    toolDefinitions = this.getAvailableToolDefinitions()
   ) {
     return this.contextBudget.assess({
       messages,
@@ -2116,7 +2204,7 @@ Skill 使用契约：
         requestId,
         toolName,
         toolUseId,
-        input,
+        input: toolName === 'browser_verify' ? browserInputForDisplay(input) : input,
         description: this.getPermissionDescription(toolName),
       })
     })
@@ -2191,6 +2279,7 @@ Skill 使用契约：
     if (toolName === 'write_file' || toolName === 'edit_file') return '修改工作区文件'
     if (toolName === 'mcp') return '调用外部 MCP Server 工具或资源'
     if (toolName === 'skill') return '加载并执行 Skill 提示模板'
+    if (toolName === 'browser_verify') return '验证本地页面、准备临时目录或导入本任务的脚本截图'
     return undefined
   }
 
@@ -2276,7 +2365,7 @@ Skill 使用契约：
     }
     const originalMessages = this.config.messages
     const systemPrompt = this.buildSystemPrompt()
-    const tools = this.tools.map(tool => tool.getDefinition())
+    const tools = this.getAvailableToolDefinitions()
     const summaryModel = this.config.provider.models.haiku || this.config.model
     const summaryWindow = Math.min(this.getConfiguredContextWindow(), getContextWindowForModel(summaryModel))
     const digest = conversationDigest([

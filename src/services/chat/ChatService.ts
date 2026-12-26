@@ -23,6 +23,7 @@ import type {
   TokenUsage,
   Provider,
   InlineMessageSegment,
+  ScreenshotRef,
 } from '../../types'
 import type { AgentServerEvent } from '../../types/messages'
 import { ProviderService } from '../provider/ProviderService'
@@ -34,6 +35,9 @@ import { SkillManager } from '../skill/SkillManager'
 import { MemoryManager } from '../memory/MemoryManager'
 import { LLMMemoryExtractor } from '../memory/LLMMemoryExtractor'
 import { QueryCancelledError, QueryEngine } from '../../core/engine/QueryEngine'
+import { BrowserManager } from '../../core/tools/browser/BrowserManager'
+import { resizeScreenshot, ScreenshotStorage } from '../../core/tools/browser/ScreenshotStorage'
+import { getToolResultArchiveDirectory } from '../../core/tools/execution/toolResultContext'
 import {
   DEFAULT_MAX_EXECUTION_SEGMENTS,
   isSuccessfulTermination,
@@ -95,6 +99,7 @@ const DEFAULT_MODEL = 'claude-3-5-sonnet-20241022'
 const DEFAULT_EFFORT_LEVEL: 'low' | 'medium' | 'high' | 'max' = 'medium'
 
 export class ChatService {
+  private readonly browserManager = new BrowserManager()
   private transcriptDeltaBuffers = new Map<string, string>()
   private transcriptDeltaFlushAt = new Map<string, number>()
   private activeThinkingBlockIds = new Map<string, string>()
@@ -238,8 +243,9 @@ export class ChatService {
     await this.persistence.flush()
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.persistence.dispose()
+    await this.browserManager.dispose()
   }
 
   private saveSessions(immediate = false): void {
@@ -501,18 +507,48 @@ export class ChatService {
   async deleteSession(sessionId: string): Promise<void> {
     // 删除操作同样会使并发中的历史会话加载失效。
     this.sessionSwitchGeneration++
+    const session = this.getSession(sessionId)
+    const engine = this.sessionRuntimes.get(sessionId)?.engine
     await this.stopGeneration(sessionId)
+    await engine?.releaseBrowserTask()
 
     this.sessions = this.sessions.filter(session => session.id !== sessionId)
     this.sessionRuntimes.delete(sessionId)
     if (this.currentSessionId === sessionId) {
       this.currentSessionId = this.sessions[0]?.id || null
       this.saveSessions()
+      await this.cleanupSessionScreenshots(session)
       // 先加载新当前会话任务再通知，避免发送空/旧列表
       await this.refreshCurrentSessionTasks()
       return
     }
     this.saveSessions()
+    await this.cleanupSessionScreenshots(session)
+  }
+
+  private screenshotStorage(session: Session): ScreenshotStorage {
+    return new ScreenshotStorage(getToolResultArchiveDirectory(
+      session.workDir, session.id, this.context.globalStorageUri.fsPath
+    ))
+  }
+
+  private async cleanupSessionScreenshots(session: Session | null): Promise<void> {
+    if (!session) return
+    await this.persistence.confirmDeletion(session.id)
+    await this.screenshotStorage(session).deleteSessionImages()
+  }
+
+  async readVerificationScreenshot(sessionId: string, imageId: string, size: 'thumbnail' | 'original'): Promise<string | undefined> {
+    const session = this.getSession(sessionId)
+    if (!session) return undefined
+    const matches = (result: { screenshots?: ScreenshotRef[] }) =>
+      result.screenshots?.some(image => image.id === imageId)
+    if (!session.transcript?.some(block => block.type === 'tool_result' && matches(block)) &&
+      !session.messages.some(message => message.role === 'tool' && matches(message))) return undefined
+    try {
+      const data = await this.screenshotStorage(session).read(imageId)
+      return (size === 'thumbnail' ? await resizeScreenshot(data, 360) : data).toString('base64')
+    } catch { return undefined }
   }
 
   getCurrentModel(): string {
@@ -1744,6 +1780,8 @@ export class ChatService {
       sessionId: session.id,
       cwd: session.workDir,
       toolResultStorageRoot: this.context.globalStorageUri.fsPath,
+      browserManager: this.browserManager,
+      frontendVerificationMode: config.get<'auto' | 'always' | 'off'>('frontendVerification.mode', 'auto'),
       provider,
       model: this.getCurrentModel(),
       effortLevel: this.effortLevel,
@@ -1782,7 +1820,8 @@ export class ChatService {
     })
 
     engine.onAgentEvent((event: AgentServerEvent) => {
-      if (runtime.engine !== engine) return
+      if (runtime.engine !== engine &&
+        (event.type !== 'tool_file_changes' || this.getSession(session.id) !== session)) return
       const recordedEvent = this.recordAgentEvent(session, event)
       this.agentEventCallback?.(recordedEvent, session.id)
     })
@@ -1909,6 +1948,11 @@ export class ChatService {
     this.saveSessions(true)
   }
 
+  recordSubAgentToolEvent(sessionId: string, event: AgentServerEvent): AgentServerEvent {
+    const session = this.getSession(sessionId)
+    return session ? this.recordAgentEvent(session, event) : event
+  }
+
   private recordAgentEvent(session: Session, event: AgentServerEvent): AgentServerEvent {
     let emittedEvent = event
 
@@ -1991,8 +2035,10 @@ export class ChatService {
       case 'tool_use_complete':
         // 工具调用完成时，finalize 当前 thinking 段与文字段，
         // 下一段各自开启新块，保持 transcript 中「文字↔工具」的交错顺序
-        this.finalizeCurrentThinkingSegment(session)
-        this.finalizeCurrentStreamingAssistant(session)
+        if (!event.parentToolUseId) {
+          this.finalizeCurrentThinkingSegment(session)
+          this.finalizeCurrentStreamingAssistant(session)
+        }
         this.appendOrUpdateTranscript(session, {
           id: event.toolUseId,
           type: 'tool_use',
@@ -2005,6 +2051,15 @@ export class ChatService {
         })
         break
 
+      case 'tool_file_changes': {
+        const block = session.transcript?.find(
+          (item): item is Extract<AgentTranscriptBlock, { type: 'tool_use' }> =>
+            item.type === 'tool_use' && item.toolUseId === event.toolUseId
+        )
+        if (block) block.workspaceFileChanges = event.changes
+        break
+      }
+
       case 'tool_result':
         this.markToolTranscriptComplete(session, event.toolUseId, event.isError)
         this.appendOrUpdateTranscript(session, {
@@ -2016,6 +2071,7 @@ export class ChatService {
           content: summarizeToolResult(event.content),
           isError: event.isError,
           outcome: event.outcome,
+          screenshots: event.screenshots,
           timestamp: now,
           parentToolUseId: event.parentToolUseId,
         })

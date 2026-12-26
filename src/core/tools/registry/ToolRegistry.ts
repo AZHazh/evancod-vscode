@@ -7,6 +7,7 @@ import type { TaskManager } from '../../../services/task/TaskManager'
 import type { Provider } from '../../../types'
 import type { Tool } from '../base/Tool'
 import type { ToolDefinition } from '../base/Tool'
+import type { BrowserManager } from '../browser/BrowserManager'
 
 export type ToolCapability = 'read' | 'write' | 'execute' | 'network' | 'interactive'
 export type ToolSource = 'builtin' | 'mcp' | 'plugin'
@@ -14,6 +15,8 @@ export type ToolSource = 'builtin' | 'mcp' | 'plugin'
 export interface ToolContext {
   sessionId?: string
   toolResultArchiveDirectory?: string
+  browserManager?: BrowserManager
+  browserTask?: object
   cwd: string
   provider: Provider
   model: string

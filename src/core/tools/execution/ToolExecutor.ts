@@ -1,10 +1,16 @@
 import type { AgentServerEvent } from '../../../types/messages'
-import type { ToolCall } from '../../../types'
+import type { ScreenshotRef, ToolCall, WorkspaceFileChange } from '../../../types'
 import { Tool, classifyToolOutcome, type ToolDefinition, type ToolResult } from '../base/Tool'
 import type { ToolOutcome } from '../../../types'
 import { BashTool, type BashExecutionContext } from './BashTool'
 import { performanceLog, performanceSnapshot } from '../../../utils/performanceLogger'
 import { prepareToolResultForContext } from './toolResultContext'
+import { browserInputForDisplay } from '../browser/BrowserInput'
+import { trackWorkspaceFileChanges } from '../file/workspaceFileChanges'
+
+const workspaceWritingTools = new Set([
+  'copy_file', 'move_file', 'delete_file', 'image_gen', 'mcp', 'enter_plan_mode', 'exit_plan_mode',
+])
 
 export interface ToolPermissionResult {
   approved: boolean
@@ -25,6 +31,7 @@ export interface ToolExecutionResult {
   content: string
   isError: boolean
   outcome?: ToolOutcome
+  screenshots?: ScreenshotRef[]
   /**
    * 结构化内容块（可选）。当工具结果含图片时，携带 Anthropic 风格的
    * tool_result blocks（text + image），供 QueryEngine 存入 tool 消息，
@@ -36,6 +43,7 @@ export interface ToolExecutionResult {
 export class ToolExecutor {
   private activeToolUseIds = new Set<string>()
   private cancellationWaiters = new Map<string, () => void>()
+  private executionSignals = new Map<string, AbortController>()
 
   constructor(
     private tools: Tool[],
@@ -69,6 +77,9 @@ export class ToolExecutor {
 
     const executionInput = this.resolveExecutionInput(name, input, permission.updatedInput)
 
+    const controller = new AbortController()
+    this.executionSignals.set(id, controller)
+    this.activeToolUseIds.add(id)
     this.callbacks.emitEvent({
       type: 'content_start',
       blockType: 'tool_use',
@@ -79,18 +90,17 @@ export class ToolExecutor {
       type: 'tool_use_complete',
       toolName: name,
       toolUseId: id,
-      input: executionInput,
+      input: name === 'browser_verify' ? browserInputForDisplay(executionInput) : executionInput,
     })
 
     try {
-      this.activeToolUseIds.add(id)
-      const execution = this.executeTool(tool, name, id, executionInput)
+      const execution = this.executeTool(tool, name, id, executionInput, controller.signal)
       const cancelled = new Promise<ToolResult>(resolve => {
         this.cancellationWaiters.set(id, () =>
           resolve({ success: false, content: '工具执行已取消', error: '工具执行已取消' })
         )
       })
-      const toolResult = await Promise.race([execution, cancelled])
+      const toolResult = name === 'browser_verify' ? await execution : await Promise.race([execution, cancelled])
       const outcome: ToolOutcome = toolResult.success
         ? 'success'
         : toolResult.outcome || classifyToolOutcome(name, toolResult.error || toolResult.content, toolResult.metadata)
@@ -108,14 +118,14 @@ export class ToolExecutor {
         const content = `工具已经执行，但完整结果归档失败：${error instanceof Error ? error.message : String(error)}。` +
           '原始输出已保留在会话的工具展示中。请先修复存储问题，不要重复执行可能有副作用的原工具。'
         this.callbacks.emitEvent({ type: 'tool_result', toolUseId: id,
-          content: `${webviewContent}\n\n${content}`, isError: true, outcome: 'error' })
+          content: `${webviewContent}\n\n${content}`, isError: true, outcome: 'error', screenshots: toolResult.screenshots })
         this.callbacks.notifyTaskListChange(name)
-        return { toolCallId: id, toolName: name, content, isError: true, outcome: 'error' }
+        return { toolCallId: id, toolName: name, content, isError: true, outcome: 'error', screenshots: toolResult.screenshots }
       }
       const llmContent = prepared.content
       // 若结果含图片，构造 vision block：文本占位 + image block，让模型真正"看见"图片
       const contentBlocks = this.buildVisionBlocks(toolResult, llmContent)
-      this.callbacks.emitEvent({ type: 'tool_result', toolUseId: id, content: webviewContent, isError: !toolResult.success, outcome })
+      this.callbacks.emitEvent({ type: 'tool_result', toolUseId: id, content: webviewContent, isError: !toolResult.success, outcome, screenshots: toolResult.screenshots })
       this.callbacks.notifyTaskListChange(name)
       performanceLog('tool.complete', { toolName: name, toolUseId: id, durationMs: Math.round(performance.now() - startedAt), resultBytes: llmContent.length, ...performanceSnapshot() })
       return {
@@ -123,6 +133,7 @@ export class ToolExecutor {
         toolName: name,
         content: llmContent,
         contentBlocks,
+        screenshots: toolResult.screenshots,
         isError: !toolResult.success,
         outcome,
       }
@@ -135,12 +146,14 @@ export class ToolExecutor {
       return { toolCallId: id, toolName: name, content, isError: true, outcome }
     } finally {
       this.activeToolUseIds.delete(id)
+      this.executionSignals.delete(id)
       this.cancellationWaiters.delete(id)
     }
   }
 
   cancelAll(): void {
     for (const toolUseId of this.activeToolUseIds) {
+      this.executionSignals.get(toolUseId)?.abort()
       this.cancellationWaiters.get(toolUseId)?.()
       this.bashTool.cancel(toolUseId)
     }
@@ -173,13 +186,25 @@ export class ToolExecutor {
     })
   }
 
-  private async executeTool(tool: Tool, toolName: string, toolUseId: string, input: unknown): Promise<ToolResult> {
+  private async executeTool(tool: Tool, toolName: string, toolUseId: string, input: unknown, signal: AbortSignal): Promise<ToolResult> {
+    const reportFileChanges = (changes: WorkspaceFileChange[]) => {
+      if (changes.length) this.callbacks.emitEvent({ type: 'tool_file_changes', toolUseId, changes })
+    }
     if (toolName !== 'bash') {
-      return tool.execute(input, { toolUseId })
+      if (!workspaceWritingTools.has(toolName)) return tool.execute(input, { toolUseId, signal })
+
+      const collectFileChanges = await trackWorkspaceFileChanges(this.cwd)
+      if (signal.aborted) return { success: false, error: '工具执行已取消' }
+      try {
+        return await tool.execute(input, { toolUseId, signal })
+      } finally {
+        reportFileChanges(await collectFileChanges())
+      }
     }
 
     const context: BashExecutionContext = {
       toolUseId,
+      onFileChanges: reportFileChanges,
       onOutput: event => this.callbacks.emitEvent({
         type: 'bash_output',
         toolUseId: event.toolUseId,
@@ -228,7 +253,8 @@ export class ToolExecutor {
 
     for (const [key, parameter] of Object.entries(definition.input_schema.properties)) {
       if (!(key in record) || record[key] === undefined || record[key] === null) continue
-      if (!this.matchesType(record[key], parameter.type)) {
+      const types = Array.isArray(parameter.type) ? parameter.type : [parameter.type]
+      if (!types.some(type => this.matchesType(record[key], type))) {
         return `Invalid input for ${definition.name}: field "${key}" must be ${parameter.type}`
       }
     }
@@ -250,6 +276,11 @@ export class ToolExecutor {
       if (metadata.image !== undefined) {
         metadata = { ...metadata }
         delete metadata.image
+      }
+      if (toolResult.screenshots && metadata.verification) {
+        const verification = { ...metadata.verification }
+        delete verification.screenshots
+        metadata = { ...metadata, verification }
       }
       // 回灌 LLM 时额外剔除 _webviewOnly（仅供前端展示的大体积数据，如图片 base64）
       if (!options?.forWebview && metadata._webviewOnly !== undefined) {

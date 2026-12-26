@@ -79,6 +79,34 @@ test('keeps streamed IDs and promotes only a successful final segment', () => {
   assert.equal(isFinalAnswer(store.uiMessages[3]), true)
 })
 
+test('keeps verification screenshots with the final answer and drops stale image responses', () => {
+  const screenshots = ['list', 'dialog', 'failure'].map((id, step) => ({
+    id, label: id, step: step + 1, mime: 'image/png' as const, width: 1280, height: 800,
+  }))
+  emit({ type: 'tool_use_complete', toolName: 'browser_verify', toolUseId: 'verify', input: {} })
+  emit({ type: 'tool_result', toolUseId: 'verify', content: '断言失败', isError: true, screenshots })
+  emit({ type: 'content_delta', itemId: 'final', text: '已检查' })
+  emit({ type: 'message_complete', completed: true })
+  const transcript = [...store.uiMessages]
+  const items = groupCompletedTurns(groupToolActivity(transcript), false)
+  const gallery = items.find(item => item.type === 'image_view_group')
+  assert.deepEqual(gallery?.images.map(image => image.screenshot?.id), ['list', 'dialog', 'failure'])
+  assert.equal(items.at(-2)?.id, gallery?.id)
+  store.requestVerificationImage('list', 'thumbnail')
+  const request = posted.at(-1).data
+  send('session.restored', { session: session('other') })
+  send('session.restored', { session: session('one', transcript, false) })
+  send('verification.image.response', { ...request, base64: 'b2xk' })
+  assert.equal(store.verificationImage('list', 'thumbnail'), undefined)
+  store.requestVerificationImage('list', 'thumbnail')
+  send('verification.image.response', { ...posted.at(-1).data, base64: 'bmV3' })
+  assert.equal(store.verificationImage('list', 'thumbnail'), 'data:image/png;base64,bmV3')
+  store.requestVerificationImage('failure', 'original')
+  send('verification.image.response', posted.at(-1).data)
+  assert.equal(store.verificationImage('failure', 'original'), null)
+  assert.deepEqual(store.uiMessages.find(item => item.type === 'tool_result')?.screenshots, screenshots)
+})
+
 test('completed turns collapse independently with frozen duration and the final answer outside', () => {
   const messages: UIMessage[] = [
     { id: 'user1', type: 'user_text', content: '修复问题', timestamp: 1000 },
@@ -143,6 +171,37 @@ test('file summaries use successful results from the same turn, including restor
     { path: 'd:/Elsewhere/one.ts', kind: 'created', line: 8, counts: { added: 5, removed: 1 } },
     { path: '/somewhere/two.md', kind: 'edited' },
   ]]])
+})
+
+test('shows all 18 files across Shell and editor tools and keeps late changes in the originating turn', () => {
+  const edited = Array.from({ length: 4 }, (_, index) => `D:/workspace/edit-${index}.vue`)
+  const scripted = Array.from({ length: 14 }, (_, index) => ({
+    path: `D:/workspace/script-${index}.vue`, kind: 'edited' as const,
+  }))
+  for (const [index, path] of edited.entries()) {
+    const toolUseId = `edit-${index}`
+    emit({ type: 'tool_use_complete', toolUseId, toolName: 'edit_file', input: {} })
+    emit({ type: 'tool_result', toolUseId, isError: false,
+      content: JSON.stringify({ success: true, metadata: { absolutePath: path } }) })
+  }
+  emit({ type: 'tool_use_complete', toolUseId: 'shell', toolName: 'bash', input: {} })
+  emit({ type: 'tool_result', toolUseId: 'shell', isError: true, content: '部分写入后失败' })
+  emit({ type: 'content_delta', itemId: 'final', text: '本轮完成' })
+  emit({ type: 'message_complete', completed: true, terminationReason: 'model_completed' })
+  emit({ type: 'tool_file_changes', toolUseId: 'shell',
+    changes: [...scripted, { path: 'd:\\WORKSPACE\\edit-0.vue', kind: 'edited' }] })
+
+  const expected = [...scripted.map(file => file.path), ...edited.slice(1), 'd:/WORKSPACE/edit-0.vue']
+    .map(path => path.toLowerCase()).sort()
+  function assertSummary() {
+    const summaries = collectFileChangesByAnswer(store.uiMessages, new Set(['final']))
+    assert.deepEqual(summaries.get('final')?.map(file => file.path.replace(/\\/g, '/').toLowerCase()).sort(), expected)
+  }
+  assertSummary()
+  const transcript = JSON.parse(JSON.stringify(store.uiMessages)) as UIMessage[]
+  send('session.restored', { session: session('two') })
+  send('session.restored', { session: session('one', transcript, false) })
+  assertSummary()
 })
 
 test('a new streaming or interrupted turn stays visible while completed history stays collapsed', () => {

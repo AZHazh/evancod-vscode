@@ -1,26 +1,48 @@
-// 使用本机 Chromium 和 CDP，直接测试真实 Vue 组件、SVG 和 Canvas，无浏览器测试依赖。
+// 使用本机 Chromium 和 CDP，直接测试真实 Vue 组件、SVG 和 Canvas。
 const assert = require('node:assert/strict')
-const { spawn } = require('node:child_process')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const http = require('node:http')
+const { chromium } = require('playwright-core')
 
 async function main() {
-  const candidates = [process.env.BROWSER_PATH,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/chromium', '/usr/bin/google-chrome'].filter(Boolean)
-  let executable
-  for (const candidate of candidates) {
-    try { await fs.access(candidate); executable = candidate; break } catch { /* 下一个路径 */ }
-  }
-  if (!executable) throw new Error('请通过 BROWSER_PATH 指定 Chromium 浏览器')
   const { build } = await import('vite')
   const output = await fs.mkdtemp(path.join(os.tmpdir(), 'evancod-diagram-build-'))
   const server = http.createServer(async (request, response) => {
     try {
       const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
+      if (pathname === '/verification-redirect') {
+        response.writeHead(302, { Location: 'https://example.invalid/' }).end()
+        return
+      }
+      if (pathname === '/verification-error') {
+        response.writeHead(500, { 'Content-Type': 'text/html' }).end('<h1>Test server error</h1>')
+        return
+      }
+      if (pathname === '/verification-spa') {
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+          <body><script>
+            if (location.hash.startsWith('#/orders')) {
+              setTimeout(() => document.body.innerHTML = '<h1>订单列表</h1><button>查询</button>', 350)
+            } else if (location.hash === '#/restricted') {
+              document.body.innerHTML = '<h1>errorPromptMessage.noPermission</h1>'
+            } else {
+              location.hash = '/'
+              console.warn('No match found for location with path "/private-test"')
+            }
+          </script></body>`)
+        return
+      }
+      if (pathname === '/verification-data') {
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+          <h1>异步列表</h1><ul></ul>
+          <button onclick="setTimeout(() => document.querySelector('ul').innerHTML = '<li>延迟数据</li>', 250)">加载</button>
+          <button onclick="fetch('/verification-error')">请求失败</button>
+          <button onclick="localStorage.setItem('isolated', 'written'); document.querySelector('output').textContent = 'written'">写入</button>
+          <output></output><script>document.querySelector('output').textContent = localStorage.getItem('isolated') || 'empty'</script>`)
+        return
+      }
       if (pathname === '/panel.html' || pathname === '/chat.html') {
         // 模拟宿主：文档位置与扩展资源目录不同，脚本使用绝对资源 URI。
         const page = pathname === '/chat.html' ? 'chat-scroll.html' : 'diagram-preview.html'
@@ -37,12 +59,10 @@ async function main() {
       response.end(await fs.readFile(target))
     } catch {
       response.statusCode = 404
-      response.end()
+      response.end('Not found')
     }
   })
   let browser
-  let socket
-  let profile
   try {
     await build({
       root: path.resolve(__dirname, '..'),
@@ -56,12 +76,11 @@ async function main() {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = server.address()
     const origin = `http://127.0.0.1:${address.port}`
-    profile = await fs.mkdtemp(path.join(os.tmpdir(), 'evancod-diagram-test-'))
-    browser = spawn(executable, [
-      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-      '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
-    ], { windowsHide: true, stdio: 'ignore' })
-    browser.on('error', error => { throw error })
+    const launchOptions = { headless: true, timeout: 15_000 }
+    browser = process.env.BROWSER_PATH
+      ? await chromium.launch({ ...launchOptions, executablePath: process.env.BROWSER_PATH })
+      : await chromium.launch({ ...launchOptions, channel: 'chrome' })
+        .catch(() => chromium.launch({ ...launchOptions, channel: 'msedge' }))
     const until = async (operation, description) => {
       const deadline = Date.now() + 45_000
       while (Date.now() < deadline) {
@@ -71,31 +90,12 @@ async function main() {
       }
       throw new Error(`超时：${description}`)
     }
-    const port = await until(async () => {
-      try { return (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0] } catch { return null }
-    }, '启动浏览器')
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-    socket = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject })
-    let sequence = 0
-    const pending = new Map()
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    const cdp = await context.newCDPSession(page)
     const browserErrors = []
-    socket.onmessage = event => {
-      const message = JSON.parse(event.data)
-      if (message.id) {
-        const call = pending.get(message.id)
-        pending.delete(message.id)
-        if (message.error) call.reject(new Error(message.error.message))
-        else call.resolve(message.result)
-      } else if (message.method === 'Runtime.exceptionThrown') {
-        browserErrors.push(message.params.exceptionDetails.text)
-      }
-    }
-    const call = (method, params = {}) => new Promise((resolve, reject) => {
-      const id = ++sequence
-      pending.set(id, { resolve, reject })
-      socket.send(JSON.stringify({ id, method, params }))
-    })
+    cdp.on('Runtime.exceptionThrown', event => browserErrors.push(event.exceptionDetails.text))
+    const call = (method, params = {}) => cdp.send(method, params)
     const evaluate = async expression => {
       const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
       if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text)
@@ -149,6 +149,7 @@ async function main() {
     await until(() => evaluate('document.body.textContent.includes("后续输出")'), '流式更新')
     assert.equal(await evaluate('document.querySelectorAll("[role=dialog]").length'), 1)
     await evaluate('document.querySelector("button[title=放大]").click()')
+    await until(() => evaluate('document.querySelector("button[title=适应窗口]").textContent.includes("125%")'), '放大 25%')
     await evaluate('document.querySelector("[role=dialog] button").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))')
     await until(() => evaluate('!document.querySelector("[role=dialog]")'), 'Escape 关闭')
     await update(`${markdown}\n\n${markdown}`)
@@ -263,7 +264,7 @@ async function main() {
     await until(() => evaluate('document.body.textContent.includes("已完成本轮修改。")'), '总结文本显示')
     assert.equal(await evaluate('document.querySelectorAll(".file-change").length'), 0)
     await evaluate('window.scrollHarness.completeFileSummary()')
-    await until(() => evaluate('document.querySelectorAll(".file-change").length === 6'), '文件卡片显示')
+    await until(() => evaluate('document.querySelectorAll(".file-change").length === 18'), '文件卡片显示')
     await until(async () => await gap() <= 2, '总结卡片显示后跟随底部')
     assert.ok(await evaluate(`(() => {
       const list = document.querySelector('.file-changes')
@@ -285,25 +286,36 @@ async function main() {
     await call('Input.dispatchMouseEvent', { type: 'mouseWheel', ...coordinates, deltaX: 0, deltaY: 120 })
     await until(() => evaluate('document.querySelector(".file-changes").scrollTop > 0'), '内部文件列表滚动')
     assert.ok(await gap() <= 2)
+    await evaluate('document.querySelectorAll(".file-change")[3].click()')
+    assert.deepEqual(await evaluate('window.scrollHarness.posted.at(-1)'), {
+      type: 'file.open', data: { path: 'D:\\Other Project\\file-4.ts', line: 4, literal: true },
+    })
     await evaluate('[...document.querySelectorAll(".file-change")].at(-1).click()')
     assert.deepEqual(await evaluate('window.scrollHarness.posted.at(-1)'), {
-      type: 'file.open', data: { path: 'D:\\Other Project\\file-6.ts', line: 6, literal: true },
+      type: 'file.open', data: { path: 'D:\\Other Project\\file-18.ts', literal: true },
     })
     assert.deepEqual(browserErrors, [])
     console.log('PASS：总结下方显示文件卡片、五张卡片高度、内部滚动和外部绝对路径打开请求')
+    await evaluate('window.scrollHarness.loadVerification()')
+    await until(() => evaluate('document.querySelectorAll(".image-view-group img").length === 3'), '三个截图缩略图')
+    assert.equal(await evaluate('window.scrollHarness.posted.filter(r => r.type === "verification.image.request" && r.data.size === "original").length'), 0)
+    await page.getByRole('button', { name: '列表 · 第 1 步' }).click()
+    await until(() => evaluate('Boolean(document.querySelector(".gallery-overlay .gallery-meta button"))'), '按需打开原图')
+    await page.keyboard.press('ArrowRight')
+    await until(() => evaluate('document.querySelector(".gallery-name")?.textContent.includes("弹窗")'), '键盘切换到第二张')
+    await page.getByRole('button', { name: '保存图片' }).click()
+    assert.equal(await evaluate('window.scrollHarness.posted.at(-1).type'), 'image.save')
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '已截取 3 张图像' }).click()
+    assert.equal(await page.locator('.image-view-group img').count(), 0)
+    await page.getByRole('button', { name: '已截取 3 张图像' }).click()
+    assert.equal(await page.locator('.image-view-group img').count(), 3)
+    assert.deepEqual(browserErrors, [])
+    console.log('PASS：聊天截图展示、按需加载、键盘切换、折叠与保存消息')
+    await require('./verification-tool.cjs').testBrowserVerification(origin, output)
   } finally {
-    socket?.close()
-    if (browser && browser.exitCode === null) {
-      const exited = new Promise(resolve => browser.once('exit', resolve))
-      browser.kill()
-      await exited
-    }
+    await browser?.close()
     if (server.listening) await new Promise(resolve => server.close(resolve))
-    if (profile) {
-      assert.equal(path.dirname(path.resolve(profile)), path.resolve(os.tmpdir()))
-      assert.ok(path.basename(profile).startsWith('evancod-diagram-test-'))
-      await fs.rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-    }
     assert.equal(path.dirname(path.resolve(output)), path.resolve(os.tmpdir()))
     assert.ok(path.basename(output).startsWith('evancod-diagram-build-'))
     await fs.rm(output, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })

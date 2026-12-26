@@ -2,7 +2,7 @@
   "name": "vscode-evancod",
   "displayName": "Evancod",
   "description": "AI-powered coding agent for VSCode",
-  "version": "1.2.4",
+  "version": "1.2.8",
   "publisher": "evancod",
   "icon": "resources/extension-icon.png",
   "engines": {
@@ -118,6 +118,21 @@
           "default": "https://www.tiandouai.com",
           "description": "new-api 同步授权站点地址"
         },
+        "evancod.frontendVerification.mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "always",
+            "off"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "按任务的验收目标决定是否验证。",
+            "涉及可见界面改动时至少验证实际渲染。",
+            "仅在当前请求明确要求浏览器验证或截图时运行。"
+          ],
+          "description": "控制 Agent 自动验证本地前端页面的时机。"
+        },
         "evancod.compactKeepRecentMessages": {
           "type": "number",
           "default": 10,
@@ -159,7 +174,7 @@
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src --ext ts",
-    "test:unit": "tsc -p tsconfig.tests.json && node --test .tmp/out-tests/core/engine/progress/__tests__/ProgressObserver.test.js .tmp/out-tests/regression-tests/agent-runtime.test.js .tmp/out-tests/regression-tests/memory.test.js .tmp/out-tests/regression-tests/task-workflow.test.js .tmp/out-tests/regression-tests/compaction.test.js .tmp/out-tests/regression-tests/conversation-runtime.test.js .tmp/out-tests/regression-tests/file-preview.test.js .tmp/out-tests/regression-tests/steering.test.js .tmp/out-tests/core/tools/search/__tests__/GrepTool.test.js",
+    "test:unit": "tsc -p tsconfig.tests.json && node --test .tmp/out-tests/core/engine/progress/__tests__/ProgressObserver.test.js .tmp/out-tests/regression-tests/agent-runtime.test.js .tmp/out-tests/regression-tests/memory.test.js .tmp/out-tests/regression-tests/task-workflow.test.js .tmp/out-tests/regression-tests/compaction.test.js .tmp/out-tests/regression-tests/conversation-runtime.test.js .tmp/out-tests/regression-tests/file-preview.test.js .tmp/out-tests/regression-tests/steering.test.js .tmp/out-tests/core/tools/search/__tests__/GrepTool.test.js .tmp/out-tests/core/tools/browser/__tests__/BrowserVerification.test.js .tmp/out-tests/core/tools/execution/__tests__/BashTool.test.js",
     "test": "node ./out/test/runTest.js",
     "install:webview": "cd webview && npm install",
     "build:webview": "npm run install:webview && cd webview && npm run build",
@@ -168,22 +183,25 @@
   },
   "devDependencies": {
     "@types/node": "^18.19.0",
+    "@types/pngjs": "6.0.5",
     "@types/vscode": "^1.80.0",
     "@typescript-eslint/eslint-plugin": "^6.15.0",
     "@typescript-eslint/parser": "^6.15.0",
-    "eslint": "^8.56.0",
-    "typescript": "^5.3.3",
     "@vscode/test-electron": "^2.3.8",
-    "@vscode/vsce": "^2.22.0"
+    "@vscode/vsce": "^2.22.0",
+    "eslint": "^8.56.0",
+    "typescript": "^5.3.3"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.30.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
     "@aws-sdk/client-bedrock-runtime": "^3.1020.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "axios": "^1.14.0",
-    "marked": "^17.0.0",
     "diff": "^8.0.0",
     "ignore": "^5.3.2",
+    "marked": "^17.0.0",
+    "playwright-core": "1.42.1",
+    "pngjs": "7.0.0",
     "zod": "^4.3.0"
   }
 }

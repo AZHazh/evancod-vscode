@@ -1,4 +1,4 @@
-import type { ToolOutcome } from '../../../types'
+import type { ScreenshotRef, ToolOutcome } from '../../../types'
 
 /**
  * Tool 基类 - 所有工具的抽象基类
@@ -36,11 +36,13 @@ import type { ToolOutcome } from '../../../types'
  * 工具参数定义
  * 使用 JSON Schema 格式
  */
+type ToolParameterType = 'string' | 'number' | 'boolean' | 'object' | 'array'
+
 export interface ToolParameter {
   /**
    * 参数类型
    */
-  type: 'string' | 'number' | 'boolean' | 'object' | 'array'
+  type: ToolParameterType | ToolParameterType[]
 
   /**
    * 参数描述
@@ -104,6 +106,11 @@ export interface ToolDefinition {
 /**
  * 工具执行结果
  */
+export interface ToolExecutionContext {
+  toolUseId?: string
+  signal?: AbortSignal
+}
+
 export interface ToolResult {
   /**
    * 是否成功
@@ -122,6 +129,8 @@ export interface ToolResult {
 
   /** 工具失败时的语义分类，供 UI 区分无结果、拒绝、可重试和真正失败。 */
   outcome?: ToolOutcome
+
+  screenshots?: ScreenshotRef[]
 
   /**
    * 元数据（可选）
@@ -161,7 +170,7 @@ export abstract class Tool {
    * @param args - 工具参数（由 AI 提供）
    * @returns Promise<ToolResult> 执行结果
    */
-  abstract execute(args: any, context?: { toolUseId?: string }): Promise<ToolResult>
+  abstract execute(args: any, context?: ToolExecutionContext): Promise<ToolResult>
 
   /**
    * 验证参数（可选）

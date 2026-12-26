@@ -13,7 +13,7 @@
  */
 
 import { Tool, type ToolDefinition, type ToolResult } from '../base/Tool'
-import { SkillManager } from '../../../services/skill/SkillManager'
+import { SKILL_SOURCE_LABEL, SkillManager } from '../../../services/skill/SkillManager'
 
 interface SkillToolParams {
   /** Skill 名称或触发命令 */
@@ -84,7 +84,7 @@ Skill 是预定义的提示词模板，用于完成特定任务。
         }
         const list = skills
           .map(s => {
-            const origin = s.source === 'workspace' ? '工作区' : '全局'
+            const origin = SKILL_SOURCE_LABEL[s.source]
             return `- ${s.metadata.name} [${origin}]: ${s.metadata.description || '无描述'}`
           })
           .join('\n')
@@ -103,7 +103,7 @@ Skill 是预定义的提示词模板，用于完成特定任务。
         const availableSkills = this.skillManager
           .listEnabledSkills()
           .map((s) => {
-            const origin = s.source === 'workspace' ? '工作区' : '全局'
+            const origin = SKILL_SOURCE_LABEL[s.source]
             return `- ${s.metadata.name} [${origin}]: ${s.metadata.description}`
           })
           .join('\n')
@@ -120,7 +120,7 @@ ${availableSkills || '无'}`)
       }
 
       // 构建返回内容
-      const origin = skill.source === 'workspace' ? '工作区' : '全局'
+      const origin = SKILL_SOURCE_LABEL[skill.source]
       let content = `已加载 Skill: ${skill.metadata.name}（${origin}）\n\n`
       content += `描述: ${skill.metadata.description}\n\n`
       content += `技能目录: ${skill.skillDir}\n`

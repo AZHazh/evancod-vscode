@@ -290,7 +290,7 @@ export async function activate(context: vscode.ExtensionContext) {
  * 注意：通过 context.subscriptions 注册的资源会自动清理
  * 这里只需要处理特殊的清理逻辑
  */
-export function deactivate() {
+export async function deactivate() {
   console.log('Evancod extension is deactivated')
 
   // 清理 TaskManager
@@ -324,8 +324,7 @@ export function deactivate() {
   }
 
   if (chatService) {
-    void chatService.flush()
-    chatService.dispose()
+    await Promise.all([chatService.flush(), chatService.dispose()])
   }
 
   // TODO: 关闭打开的连接

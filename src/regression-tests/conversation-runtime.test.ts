@@ -8,6 +8,7 @@ import type { QueryEngine } from '../core/engine/QueryEngine'
 import { OpenAIResponsesClient } from '../core/services/api/OpenAIResponsesClient'
 import type { AgentServerEvent } from '../types/messages'
 import { prepareSessionForPersistence } from '../services/persistence/sessionSerialization'
+import { BrowserManager } from '../core/tools/browser/BrowserManager'
 
 const loader = Module as unknown as { _load: (id: string, ...args: unknown[]) => unknown }
 const originalLoad = loader._load
@@ -47,6 +48,36 @@ function fixture() {
 }
 
 describe('provider independent conversation lifecycle', () => {
+  it('includes frontend verification rules only when the browser tool is available', async () => {
+    const browserManager = new BrowserManager()
+    type Config = ConstructorParameters<typeof QueryEngineConstructor>[0]
+    type EngineState = { requestSystemPrompt: string; getAvailableToolDefinitions(): { name: string }[] }
+    const inspect = (extra: Partial<Config>) => new QueryEngineConstructor({
+      cwd: '/workspace', model: 'test-model', messages: [], browserManager,
+      provider: { apiFormat: 'openai_chat', apiKey: 'mock', models: {} } as Config['provider'],
+      ...extra,
+    }) as unknown as EngineState
+
+    try {
+      const automatic = inspect({})
+      assert.ok(automatic.getAvailableToolDefinitions().some(tool => tool.name === 'browser_verify'))
+      assert.match(automatic.requestSystemPrompt, /前端验证模式 auto/)
+      assert.match(automatic.requestSystemPrompt, /如果打开页面可能改变你的结论，主动用 browser_verify/)
+      assert.match(automatic.requestSystemPrompt, /现有证据已经能回答用户的问题，可以直接结束验证/)
+      assert.match(automatic.requestSystemPrompt, /独有控件或数据行/)
+      assert.match(automatic.requestSystemPrompt, /prepareScript.*bash.*importScreenshots/)
+      assert.match(automatic.requestSystemPrompt, /单个 404 不能确定后端未启动/)
+      assert.match(inspect({ frontendVerificationMode: 'always' }).requestSystemPrompt, /涉及可见界面改动至少检查实际渲染/)
+      assert.match(inspect({ frontendVerificationMode: 'off' }).requestSystemPrompt, /只在用户本轮明确要求/)
+      for (const restricted of [inspect({ readOnly: true }), inspect({ permissionMode: 'plan' }), inspect({ browserManager: undefined })]) {
+        assert.equal(restricted.getAvailableToolDefinitions().some(tool => tool.name === 'browser_verify'), false)
+        assert.doesNotMatch(restricted.requestSystemPrompt, /前端验证模式/)
+      }
+    } finally {
+      await browserManager.dispose()
+    }
+  })
+
   it('preserves serialized Responses prefixes across engine recreation and task changes', async () => {
     const { service, session } = fixture()
     session.workDir = '/workspace'
@@ -131,6 +162,21 @@ describe('provider independent conversation lifecycle', () => {
       assert.equal((session.transcript?.[0] as any).phase, 'commentary')
     })
   }
+
+  it('persists background file changes on the original tool after the turn finishes', () => {
+    const { session, emit } = fixture()
+    emit({ type: 'tool_use_complete', toolName: 'bash', toolUseId: 'background', input: {} })
+    emit({ type: 'tool_result', toolUseId: 'background', content: 'started', isError: false })
+    emit({ type: 'content_delta', itemId: 'final', text: '已启动' })
+    emit({ type: 'message_complete', completed: true, terminationReason: 'model_completed' })
+    const changes = [{ path: '/workspace/generated.vue', kind: 'created' as const }]
+    emit({ type: 'tool_file_changes', toolUseId: 'background', changes })
+
+    const restored = JSON.parse(JSON.stringify(prepareSessionForPersistence(session))) as Session
+    const tool = restored.transcript?.find(block => block.type === 'tool_use')
+    assert.deepEqual(tool?.workspaceFileChanges, changes)
+    assert.equal(restored.transcript?.at(-1)?.type, 'assistant_text')
+  })
 
   it('discards only the active draft and isolates concurrent sessions', () => {
     const { session, emit } = fixture()

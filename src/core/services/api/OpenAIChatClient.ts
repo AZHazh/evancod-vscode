@@ -1,7 +1,7 @@
 import type { Message, TokenUsage } from '../../../types'
 import { getModelMaxOutputTokens } from '../../../utils/model/modelTokens'
 import { resolveOpenAIReasoningEffort } from '../../../utils/thinking'
-import { sanitizeToolMessageSequence } from './toolMessageSanitizer'
+import { sanitizeToolMessageSequence, toolImageBlocks } from './toolMessageSanitizer'
 import {
   fetchOpenAIRequest,
   createFetchError,
@@ -263,8 +263,15 @@ function convertOpenAIChatMessages(rawMessages: Message[]): any[] {
   // 兜底修复未配对的 tool_calls / tool 结果，否则 OpenAI 直接 400
   const messages = sanitizeToolMessageSequence(rawMessages)
   const converted: any[] = []
+  let toolImages: NonNullable<Message['contentBlocks']> = []
+  const flushToolImages = () => {
+    if (!toolImages.length) return
+    converted.push({ role: 'user', content: buildOpenAIChatUserContent({ contentBlocks: toolImages, content: '' }) })
+    toolImages = []
+  }
 
   for (const message of messages) {
+    if (message.role !== 'tool') flushToolImages()
     if (message.role === 'system') {
       converted.push({ role: 'system', content: message.content })
       continue
@@ -281,6 +288,7 @@ function convertOpenAIChatMessages(rawMessages: Message[]): any[] {
         // OpenAI 协议要求 tool 消息的 content 为字符串（不同于 Anthropic 的数组结构）
         content: stringifyToolResultContent(message.content),
       })
+      toolImages.push(...toolImageBlocks(message))
       continue
     }
 
@@ -312,10 +320,11 @@ function convertOpenAIChatMessages(rawMessages: Message[]): any[] {
     converted.push({ role: 'user', content: buildOpenAIChatUserContent(message) })
   }
 
+  flushToolImages()
   return converted
 }
 
-function buildOpenAIChatUserContent(message: Message): string | any[] {
+function buildOpenAIChatUserContent(message: Pick<Message, 'content' | 'contentBlocks'>): string | any[] {
   if (!message.contentBlocks?.length) return message.content
 
   return message.contentBlocks.map(block => {

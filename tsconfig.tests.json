@@ -7,6 +7,8 @@
   "include": [
     "src/regression-tests/**/*.test.ts",
     "src/core/engine/progress/__tests__/**/*.test.ts",
+    "src/core/tools/browser/__tests__/**/*.test.ts",
+    "src/core/tools/execution/__tests__/**/*.test.ts",
     "src/core/tools/search/__tests__/**/*.test.ts"
   ],
   "exclude": []

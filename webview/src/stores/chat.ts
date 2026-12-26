@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, toRaw, isRef } from 'vue'
+import { ref, computed, toRaw, isRef, shallowReactive, watch } from 'vue'
 import { useVSCode } from '@/composables/useVSCode'
 import { useProviderStore } from './provider'
 import { useAgentStore } from './agent'
@@ -13,6 +13,7 @@ import type {
   MessageSkill,
   InlineMessageSegment,
   SessionAgentRuntimeSnapshot,
+  VerificationImageRequest,
 } from '@/types'
 
 import { reorderTranscript } from '@/utils/messageGrouping'
@@ -264,6 +265,49 @@ export const useChatStore = defineStore('chat', () => {
     window.addEventListener('message', handleMessage)
   }
 
+  const screenshotCache = shallowReactive(new Map<string, string | null>())
+  const screenshotRequests = new Map<string, { requestId: string; timeout: number }>()
+  let screenshotRequestSequence = 0
+  const screenshotKey = (sessionId: string, id: string, size: VerificationImageRequest['size']) => `${sessionId}:${id}:${size}`
+
+  watch(() => currentSession.value?.id, () => {
+    for (const request of screenshotRequests.values()) window.clearTimeout(request.timeout)
+    screenshotRequests.clear()
+  }, { flush: 'sync' })
+
+  function verificationImage(id: string, size: VerificationImageRequest['size']): string | null | undefined {
+    const sessionId = currentSession.value?.id
+    return sessionId ? screenshotCache.get(screenshotKey(sessionId, id, size)) : undefined
+  }
+
+  function requestVerificationImage(imageId: string, size: VerificationImageRequest['size']) {
+    const sessionId = currentSession.value?.id
+    if (!sessionId) return
+    const key = screenshotKey(sessionId, imageId, size)
+    if (screenshotCache.has(key) || screenshotRequests.has(key)) return
+    const requestId = `verification-${++screenshotRequestSequence}`
+    const timeout = window.setTimeout(() => receiveVerificationImage({ sessionId, imageId, requestId, size }), 12_000)
+    screenshotRequests.set(key, { requestId, timeout })
+    vscode.postMessage({ type: 'verification.image.request', data: { sessionId, imageId, requestId, size } })
+  }
+
+  function receiveVerificationImage(data: VerificationImageRequest & { base64?: string }) {
+    if (!data || currentSession.value?.id !== data.sessionId) return
+    const key = screenshotKey(data.sessionId, data.imageId, data.size)
+    const request = screenshotRequests.get(key)
+    if (!request || request.requestId !== data.requestId) return
+    window.clearTimeout(request.timeout)
+    screenshotRequests.delete(key)
+    screenshotCache.set(key, data.base64 ? `data:image/png;base64,${data.base64}` : null)
+    let bytes = [...screenshotCache.values()].reduce((sum, image) => sum + (image?.length || 0), 0)
+    for (const [cachedKey, image] of screenshotCache) {
+      if (screenshotCache.size <= 48 && bytes <= 24 * 1024 * 1024) break
+      if (cachedKey === key) break
+      screenshotCache.delete(cachedKey)
+      bytes -= image?.length || 0
+    }
+  }
+
   function createNewSession() {
     vscode.postMessage({
       type: 'session.new',
@@ -275,6 +319,9 @@ export const useChatStore = defineStore('chat', () => {
     const message = event.data
 
     switch (message.type) {
+      case 'verification.image.response':
+        receiveVerificationImage(message.data)
+        break
       case 'session.restored':
         flushStreamingRafs()
         clearAllPermissionResponseRetries()
@@ -629,6 +676,7 @@ export const useChatStore = defineStore('chat', () => {
               existing?.isPending ??
               (toolCall.status === 'pending' || toolCall.status === 'running'),
             bash: existing?.bash,
+            workspaceFileChanges: existing?.workspaceFileChanges,
             notification: existing?.notification || agentTaskNotifications.value[toolCall.id],
           })
         }
@@ -649,6 +697,7 @@ export const useChatStore = defineStore('chat', () => {
           content: message.content,
           isError: false,
           outcome: (message as any).outcome,
+          screenshots: message.screenshots,
           timestamp: message.timestamp,
         })
       }
@@ -889,6 +938,13 @@ export const useChatStore = defineStore('chat', () => {
             data: null,
           })
         }
+        break
+
+      case 'tool_file_changes':
+        updateToolUseMessage(event.toolUseId, message => ({
+          ...message,
+          workspaceFileChanges: event.changes,
+        }))
         break
 
       case 'bash_output':
@@ -1293,6 +1349,7 @@ export const useChatStore = defineStore('chat', () => {
       partialInput,
       parentToolUseId: input?.parentToolUseId,
       bash: existingItem?.bash,
+      workspaceFileChanges: existingItem?.workspaceFileChanges,
       notification: existingItem?.notification,
     }
 
@@ -1327,6 +1384,7 @@ export const useChatStore = defineStore('chat', () => {
       content: event.content,
       isError: event.isError,
       outcome: event.outcome,
+      screenshots: event.screenshots,
       timestamp: Date.now(),
       parentToolUseId: event.parentToolUseId,
     }
@@ -1369,7 +1427,7 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
-  function updateBashMessage(
+  function updateToolUseMessage(
     toolUseId: string,
     updater: (
       message: Extract<UIMessage, { type: 'tool_use' }>
@@ -1388,7 +1446,7 @@ export const useChatStore = defineStore('chat', () => {
     text: string,
     taskId?: string
   ) {
-    updateBashMessage(toolUseId, message => {
+    updateToolUseMessage(toolUseId, message => {
       const bash = message.bash || { stdout: '', stderr: '' }
       return {
         ...message,
@@ -1409,7 +1467,7 @@ export const useChatStore = defineStore('chat', () => {
     exitCode?: number | null,
     taskId?: string
   ) {
-    updateBashMessage(toolUseId, message => {
+    updateToolUseMessage(toolUseId, message => {
       const bash = message.bash || { stdout: '', stderr: '' }
       return {
         ...message,
@@ -1758,6 +1816,8 @@ export const useChatStore = defineStore('chat', () => {
 
   return {
     currentSession,
+    verificationImage,
+    requestVerificationImage,
     sessions,
     isStreaming,
     currentModel,

@@ -1,5 +1,10 @@
 import type { Plan } from '@/stores/plan'
 
+export interface WorkspaceFileChange {
+  path: string
+  kind: 'created' | 'edited' | 'deleted'
+}
+
 export type ToolOutcome =
   | 'success'
   | 'no_match'
@@ -60,7 +65,7 @@ export interface SkillEntry {
   name: string
   description: string
   trigger: string
-  source: 'global' | 'workspace'
+  source: 'builtin' | 'global' | 'workspace'
 }
 
 export interface AgentDefinition {
@@ -128,7 +133,25 @@ export interface GeneratedImageRef {
   name?: string
 }
 
+export interface ScreenshotRef {
+  id: string
+  label: string
+  step: number
+  mime: 'image/png'
+  width: number
+  height: number
+  failure?: boolean
+}
+
+export interface VerificationImageRequest {
+  sessionId: string
+  imageId: string
+  requestId: string
+  size: 'thumbnail' | 'original'
+}
+
 export interface Message {
+  screenshots?: ScreenshotRef[]
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
@@ -281,11 +304,15 @@ export type UIMessage =
       executionStatus?: 'completed' | 'failed' | 'cancelled'
       parentToolUseId?: string
       bash?: BashRuntimeState
+      workspaceFileChanges?: WorkspaceFileChange[]
       notification?: AgentTaskNotification
+      screenshots?: ScreenshotRef[]
+      imagePreviews?: { src: string; name: string }[]
     }
   | {
       id: string
       type: 'tool_result'
+      screenshots?: ScreenshotRef[]
       toolUseId: string
       content: unknown
       isError: boolean
@@ -424,12 +451,14 @@ export type AgentServerEvent =
     }
   | {
       type: 'tool_result'
+      screenshots?: ScreenshotRef[]
       toolUseId: string
       content: unknown
       isError: boolean
       outcome?: ToolOutcome
       parentToolUseId?: string
     }
+  | { type: 'tool_file_changes'; toolUseId: string; changes: WorkspaceFileChange[] }
   | {
       type: 'permission_request'
       requestId: string

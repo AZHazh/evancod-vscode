@@ -89,6 +89,51 @@ test('delivers literal output without aborting or inferring tool use from its wo
   }
 })
 
+test('lets the model choose whether browser evidence is needed during completion review', async () => {
+  for (const [mode, request] of [
+    ['auto', '迁移客户 POP 素材页面，核对旧版功能'],
+    ['auto', '把标题字号改成 16px'],
+    ['off', '迁移客户 POP 素材页面'],
+    [undefined, '迁移客户 POP 素材页面'],
+  ] as const) {
+    let requests = 0
+    let completed = false
+    const { engine } = fixture(async (messages: Message[]) => {
+      requests++
+      if (requests === 1) {
+        return { content: '', toolCalls: [{ id: 'finish', name: 'task_update', input: {} }] }
+      }
+      const review = messages.find(message => message.content.startsWith('[内部完成复核]'))
+      assert.ok(review)
+      assert.equal(messages.some(message => message.toolName === 'browser_verify'), false)
+      if (mode === 'auto') {
+        assert.match(review.content, /判断是否有关键页面状态缺少证据/)
+        assert.match(review.content, /可以先调用 browser_verify/)
+      } else if (mode === 'off') {
+        assert.match(review.content, /只在用户本轮明确要求/)
+        assert.doesNotMatch(review.content, /判断是否有关键页面状态缺少证据/)
+      } else {
+        assert.doesNotMatch(review.content, /browser_verify|浏览器验收/)
+      }
+      return { content: '完成复核' }
+    })
+    if (mode) {
+      engine.tools = [{ name: 'browser_verify', getDefinition: () => ({ name: 'browser_verify' }) }]
+      engine.config.frontendVerificationMode = mode
+    }
+    engine.config.taskManager = {
+      listTasks: () => completed ? [{ id: 'migration', status: 'completed' }] : [],
+      getRequirementsForTask: () => [],
+    }
+    engine.executeToolCalls = async () => {
+      completed = true
+      return { noProgress: false, results: [{ toolCallId: 'finish', toolName: 'task_update', content: 'ok', isError: false }] }
+    }
+    assert.equal((await engine.query(request)).content, '完成复核')
+    assert.equal(requests, 2)
+  }
+})
+
 test('continues deliberate repetition only after the provider reports truncation', async () => {
   const first = 'ABC'.repeat(800)
   const rest = 'ABC'.repeat(200)

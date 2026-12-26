@@ -663,6 +663,13 @@ export class SessionPersistenceService {
     }
   }
 
+  async confirmDeletion(sessionId: string): Promise<void> {
+    await this.flush()
+    if (!this.lastSavedSnapshot || this.lastSavedSnapshot.has(sessionId)) {
+      throw new Error('会话删除尚未持久化，截图仍保存在本地')
+    }
+  }
+
   /**
    * 销毁服务（清理资源）
    */

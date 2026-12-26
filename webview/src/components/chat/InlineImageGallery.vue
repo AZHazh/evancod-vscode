@@ -1,18 +1,42 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { Maximize2 } from 'lucide-vue-next'
 import type { AttachmentContext } from '@/types'
-import { galleryImagesFromAttachments } from '@/utils/imageAttachments'
+import { galleryImagesFromAttachments, type GalleryImage } from '@/utils/imageAttachments'
 import ImageGalleryModal from '@/components/common/ImageGalleryModal.vue'
 
 const props = defineProps<{
   attachments?: AttachmentContext[]
+  images?: GalleryImage[]
 }>()
+const emit = defineEmits<{ visible: [index: number]; active: [index: number]; save: [index: number] }>()
 
-const images = computed(() => galleryImagesFromAttachments(props.attachments))
+const images = computed(() => props.images ?? galleryImagesFromAttachments(props.attachments))
 
 const modalOpen = ref(false)
 const activeIndex = ref(0)
+let observer: IntersectionObserver | undefined
+const observed = new Map<number, Element>()
+
+function observe(element: Element | null, index: number) {
+  if (!props.images) return
+  const previous = observed.get(index)
+  if (previous === element) return
+  if (previous) observer?.unobserve(previous)
+  observed.delete(index)
+  if (!element) return
+  observed.set(index, element)
+  observer ??= new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue
+      const index = Number((entry.target as HTMLElement).dataset.imageIndex)
+      emit('visible', index)
+    }
+  })
+  observer.observe(element)
+}
+
+onBeforeUnmount(() => observer?.disconnect())
 
 function openAt(index: number) {
   activeIndex.value = index
@@ -21,6 +45,7 @@ function openAt(index: number) {
 
 function hideBrokenImage(event: Event) {
   const image = event.target as HTMLImageElement
+  if (props.images) return
   const card = image.closest('.image-card') as HTMLElement | null
   if (card) card.style.display = 'none'
 }
@@ -34,15 +59,22 @@ function hideBrokenImage(event: Event) {
         :key="`${image.name}-${index}`"
         type="button"
         class="image-card"
+        :data-image-index="index"
+        :ref="element => observe(element as Element | null, index)"
+        :aria-label="image.name"
         @click="openAt(index)"
       >
         <img
+          v-if="image.src"
           :src="image.src"
           :alt="image.name"
           loading="lazy"
           :style="{ maxHeight: images.length === 1 ? '320px' : '200px' }"
           @error="hideBrokenImage"
         />
+        <span v-else class="image-placeholder" :style="{ aspectRatio: image.aspectRatio }">
+          {{ image.missing ? '截图已失效' : '正在加载截图' }}
+        </span>
 
         <div class="hover-mask">
           <span class="fullscreen-icon"><Maximize2 /></span>
@@ -58,6 +90,8 @@ function hideBrokenImage(event: Event) {
       v-model="modalOpen"
       :images="images"
       :initial-index="activeIndex"
+      @active="index => emit('active', index)"
+      @save="index => emit('save', index)"
     />
   </div>
 </template>
@@ -75,6 +109,14 @@ function hideBrokenImage(event: Event) {
 
 .image-grid.single {
   grid-template-columns: minmax(0, 1fr);
+}
+
+.image-placeholder {
+  display: grid;
+  place-items: center;
+  min-height: 70px;
+  max-height: 200px;
+  color: var(--chat-color-text-secondary);
 }
 
 .image-card {

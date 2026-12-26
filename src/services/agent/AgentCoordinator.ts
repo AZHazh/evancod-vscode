@@ -56,6 +56,7 @@ interface IWebviewManager {
   sendAgentStarted(agent: any, sessionId?: string): void
   sendAgentCompleted(result: SubAgentResult, sessionId?: string): void
   sendAgentEvent(event: AgentServerEvent, sessionId?: string): void
+  sendSubAgentToolEvent(event: AgentServerEvent, sessionId?: string): void
 }
 
 /**
@@ -428,13 +429,15 @@ export class AgentCoordinator {
         })
         this.webviewManager?.sendAgentEvent(requestEvent, config.sessionId)
       } else if (event.type === 'tool_use_complete' || event.type === 'tool_result') {
-        this.webviewManager?.sendAgentEvent(
+        this.webviewManager?.sendSubAgentToolEvent(
           {
             ...event,
             parentToolUseId: event.parentToolUseId || config.toolUseId,
           },
           config.sessionId
         )
+      } else if (event.type === 'tool_file_changes') {
+        this.webviewManager?.sendSubAgentToolEvent(event, config.sessionId)
       } else if (event.type === 'bash_output' || event.type === 'bash_status') {
         this.webviewManager?.sendAgentEvent(event, config.sessionId)
       } else if (event.type === 'permission_response') {

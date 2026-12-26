@@ -23,6 +23,7 @@ export function isFinalAnswer(message: ActivityItem): message is AssistantMessag
 }
 
 function messagesIn(item: ActivityItem): UIMessage[] {
+  if (item.type === 'image_view_group') return []
   return item.type === 'tool_activity_group' ? item.messages : [item]
 }
 
@@ -54,8 +55,8 @@ export function groupCompletedTurns(
     }
 
     // 图片是本轮产物，完成后仍留在最终答复旁，避免被过程折叠隐藏。
-    const process = pending.filter(item => item.type !== 'image_generation')
-    const images = pending.filter(item => item.type === 'image_generation')
+    const isImage = (item: ActivityItem) => item.type === 'image_generation' || item.type === 'image_view_group'
+    const [process, images] = [pending.filter(item => !isImage(item)), pending.filter(isImage)]
     if (process.length) {
       const timestamps = process
         .flatMap(messagesIn)

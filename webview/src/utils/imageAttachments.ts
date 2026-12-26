@@ -3,6 +3,10 @@ import type { AttachmentContext, ComposerAttachment } from '@/types'
 export interface GalleryImage {
   src: string
   name: string
+  original?: string | null
+  aspectRatio?: number
+  missing?: boolean
+  canSave?: boolean
 }
 
 /**

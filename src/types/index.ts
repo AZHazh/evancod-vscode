@@ -1,3 +1,13 @@
+export interface ScreenshotRef {
+  id: string
+  label: string
+  step: number
+  mime: 'image/png'
+  width: number
+  height: number
+  failure?: boolean
+}
+
 export interface ContentBlock {
   type: 'text' | 'image'
   text?: string
@@ -160,6 +170,11 @@ export interface GeneratedImageRef {
   name?: string
 }
 
+export interface WorkspaceFileChange {
+  path: string
+  kind: 'created' | 'edited' | 'deleted'
+}
+
 export type AgentTranscriptBlock =
   | {
       id: string
@@ -213,10 +228,12 @@ export type AgentTranscriptBlock =
       parentToolUseId?: string
       notification?: AgentTaskNotification
       bash?: BashRuntimeState
+      workspaceFileChanges?: WorkspaceFileChange[]
     }
   | {
       id: string
       type: 'tool_result'
+      screenshots?: ScreenshotRef[]
       toolUseId: string
       content: unknown
       isError: boolean
@@ -256,6 +273,7 @@ export type AgentTranscriptBlock =
     }
 
 export interface Message {
+  screenshots?: ScreenshotRef[]
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string

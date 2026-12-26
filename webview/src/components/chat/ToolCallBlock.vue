@@ -128,6 +128,7 @@ const title = computed(() => {
     skill: 'Skill',
     image_gen: 'Image',
     web_fetch: 'Fetch',
+    browser_verify: '页面验证',
     web_search: 'Search',
     git_status: 'Git Status',
     git_diff: 'Git Diff',
@@ -162,7 +163,7 @@ const iconType = computed(() => {
   if (props.toolName === 'ask_user_question') return 'ask'
   if (props.toolName === 'enter_plan_mode') return 'plan'
   if (props.toolName === 'exit_plan_mode') return 'plan'
-  if (props.toolName === 'web_fetch') return 'web'
+  if (props.toolName === 'web_fetch' || props.toolName === 'browser_verify') return 'web'
   if (props.toolName === 'web_search') return 'search'
   if (props.toolName === 'git_status') return 'git'
   if (props.toolName === 'git_diff') return 'git'

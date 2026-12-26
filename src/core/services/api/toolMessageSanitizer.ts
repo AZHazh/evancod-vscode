@@ -1,4 +1,12 @@
-import type { Message } from '../../../types'
+import type { ContentBlock, Message } from '../../../types'
+
+export function toolImageBlocks(message: Message): ContentBlock[] {
+  if (!message.contentBlocks?.some(block => block.type === 'image' && block.source?.data)) return []
+  return [
+    { type: 'text', text: `工具 ${message.toolName || ''}（调用 ${message.toolCallId}）的图片证据` },
+    ...message.contentBlocks.filter((block, index) => index !== 0 || block.type !== 'text' || block.text !== message.content),
+  ]
+}
 
 /**
  * 合成工具结果的占位文本。用户在工具执行前后取消、或下一轮请求抛错时，

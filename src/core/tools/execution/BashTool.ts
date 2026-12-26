@@ -10,6 +10,8 @@
 import { Tool, type ToolDefinition, type ToolResult } from '../base/Tool'
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import * as fs from 'fs'
+import type { WorkspaceFileChange } from '../../../types'
+import { trackWorkspaceFileChanges } from '../file/workspaceFileChanges'
 
 function terminateProcess(child: ChildProcessWithoutNullStreams): void {
   if (process.platform === 'win32' && child.pid) {
@@ -53,6 +55,7 @@ export interface BashExecutionContext {
   toolUseId: string
   onOutput?: (event: { toolUseId: string; taskId?: string; stream: BashStream; text: string }) => void
   onStatus?: (event: { toolUseId: string; taskId?: string; status: BashStatus; exitCode?: number | null }) => void
+  onFileChanges?: (changes: WorkspaceFileChange[]) => void
 }
 
 interface RunningProcess {
@@ -159,6 +162,9 @@ export class BashTool extends Tool {
       }
 
       const shell = await this.resolveShell()
+      const collectFileChanges = context?.onFileChanges
+        ? await trackWorkspaceFileChanges(this.cwd)
+        : undefined
       if (this.cancelledBeforeStart.delete(toolUseId)) {
         return this.createErrorResult('命令已取消')
       }
@@ -204,6 +210,7 @@ export class BashTool extends Tool {
       }, timeout)
 
       let settled = false
+      let fileChanges: Promise<void> | undefined
       const completion = new Promise<ToolResult>(resolve => {
         const finish = (status: BashStatus, code: number) => {
           if (settled) return
@@ -227,6 +234,13 @@ export class BashTool extends Tool {
         })
 
         child.on('close', code => {
+          if (child.pid && collectFileChanges) {
+            fileChanges = collectFileChanges().then(changes => {
+              if (changes.length) context?.onFileChanges?.(changes)
+            }).catch(error => {
+              console.warn('[BashTool] 记录文件变更失败', error)
+            })
+          }
           const exitCode = typeof code === 'number' ? code : 1
           const cancelled = runningProcess.cancelled
           const status: BashStatus = cancelled ? 'cancelled' : timedOut ? 'timeout' : exitCode === 0 ? 'completed' : 'error'
@@ -249,7 +263,9 @@ export class BashTool extends Tool {
         })
       }
 
-      return await completion
+      const result = await completion
+      await fileChanges
+      return result
     } catch (error) {
       return this.createErrorResult(error)
     }

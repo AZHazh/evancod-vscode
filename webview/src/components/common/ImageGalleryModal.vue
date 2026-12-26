@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, X } from 'lucide-vue-next'
 import type { GalleryImage } from '@/utils/imageAttachments'
 
@@ -16,12 +16,16 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
+  active: [index: number]
+  save: [index: number]
 }>()
 
 const activeIndex = ref(props.initialIndex)
 
 const activeImage = computed(() => props.images[activeIndex.value])
 const hasMultiple = computed(() => props.images.length > 1)
+const closeButton = ref<HTMLButtonElement>()
+let previousFocus: HTMLElement | undefined
 
 function clampIndex(index: number): number {
   if (props.images.length === 0) return 0
@@ -78,14 +82,22 @@ watch(
   () => props.modelValue,
   open => {
     if (open) {
+      previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
       activeIndex.value = clampIndex(props.initialIndex)
       bindKeyboard()
+      void nextTick(() => closeButton.value?.focus())
     } else {
       unbindKeyboard()
+      previousFocus?.focus()
+      previousFocus = undefined
     }
   },
   { immediate: true }
 )
+
+watch([() => props.modelValue, activeIndex], ([open, index]) => {
+  if (open) emit('active', index)
+}, { immediate: true })
 
 onBeforeUnmount(unbindKeyboard)
 </script>
@@ -93,8 +105,8 @@ onBeforeUnmount(unbindKeyboard)
 <template>
   <Teleport to="body">
     <Transition name="gallery-fade">
-      <div v-if="modelValue && activeImage" class="gallery-overlay" @click="close">
-        <button class="gallery-close" type="button" aria-label="关闭" @click.stop="close">
+      <div v-if="modelValue && activeImage" class="gallery-overlay" role="dialog" aria-modal="true" aria-label="图片预览" @click="close">
+        <button ref="closeButton" class="gallery-close" type="button" aria-label="关闭" @click.stop="close">
           <X />
         </button>
 
@@ -109,12 +121,16 @@ onBeforeUnmount(unbindKeyboard)
         </button>
 
         <div class="gallery-stage" @click.stop>
-          <img :src="activeImage.src" :alt="activeImage.name" class="gallery-image" />
+          <img v-if="activeImage.original || activeImage.src" :src="activeImage.original || activeImage.src" :alt="activeImage.name" class="gallery-image" />
+          <span v-if="activeImage.original === null || (!activeImage.src && !activeImage.original)" role="status">
+            {{ activeImage.original === null ? '截图已失效' : '正在加载原图' }}
+          </span>
           <div class="gallery-meta">
             <span class="gallery-name">{{ activeImage.name }}</span>
             <span v-if="hasMultiple" class="gallery-count">
               {{ activeIndex + 1 }} / {{ images.length }}
             </span>
+            <button v-if="activeImage.canSave && activeImage.original" type="button" @click="emit('save', activeIndex)">保存图片</button>
           </div>
         </div>
 
@@ -137,7 +153,8 @@ onBeforeUnmount(unbindKeyboard)
             :class="{ active: index === activeIndex }"
             @click="select(index)"
           >
-            <img :src="image.src" :alt="image.name" />
+            <img v-if="image.src" :src="image.src" :alt="image.name" />
+            <span v-else :aria-label="image.name">{{ index + 1 }}</span>
           </button>
         </div>
       </div>

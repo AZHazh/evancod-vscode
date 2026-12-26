@@ -71,7 +71,11 @@ export interface SkillMetadata {
  * - global：全局目录 ~/.evancod/skills/
  * - workspace：工作区目录 <workspace>/.evancod/skills/
  */
-export type SkillSource = 'global' | 'workspace'
+export type SkillSource = 'builtin' | 'global' | 'workspace'
+
+export const SKILL_SOURCE_LABEL: Record<SkillSource, string> = {
+  builtin: '内置', global: '全局', workspace: '工作区',
+}
 
 /**
  * Skill 定义
@@ -211,6 +215,7 @@ enabled: true
    */
   private async loadAllSkills(): Promise<void> {
     this.skills.clear()
+    await this.loadSkillsFromDir(vscode.Uri.joinPath(this.context.extensionUri, 'resources', 'skills').fsPath, 'builtin')
     // 旧全局目录优先，新的 Evancod 全局目录和工作区目录依次覆盖同名项。
     await this.loadSkillsFromDir(this.legacyGlobalSkillsDir, 'global')
     await this.loadSkillsFromDir(this.globalSkillsDir, 'global')

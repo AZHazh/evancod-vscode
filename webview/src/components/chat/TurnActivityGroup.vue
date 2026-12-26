@@ -6,6 +6,7 @@ import { formatElapsed } from '@/utils/formatElapsed'
 import type { TurnActivityGroup } from '@/utils/conversationGrouping'
 import MessageItem from './MessageItem.vue'
 import ToolActivityGroup from './ToolActivityGroup.vue'
+import ImageViewGroup from './ImageViewGroup.vue'
 
 const props = defineProps<{ group: TurnActivityGroup }>()
 const chatStore = useChatStore()
@@ -39,6 +40,7 @@ const elapsed = computed(() => formatElapsed((props.group.endedAt - props.group.
     >
       <template v-for="item in group.items" :key="item.id">
         <ToolActivityGroup v-if="item.type === 'tool_activity_group'" :group="item" />
+        <ImageViewGroup v-else-if="item.type === 'image_view_group'" :group="item" />
         <MessageItem v-else :message="item" />
       </template>
     </div>

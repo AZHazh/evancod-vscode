@@ -7,7 +7,9 @@ import { formatElapsed } from '@/utils/formatElapsed'
 import MessageItem from './MessageItem.vue'
 import ToolActivityGroup from './ToolActivityGroup.vue'
 import TurnActivityGroup from './TurnActivityGroup.vue'
-import { groupToolActivity, type ActivityItem } from '@/utils/activityGrouping'
+import ImageViewGroup from './ImageViewGroup.vue'
+import { groupToolActivity, readFilePreviews, type ActivityItem } from '@/utils/activityGrouping'
+import { base64ToDataUrl, fileName, type GalleryImage } from '@/utils/imageAttachments'
 import {
   groupCompletedTurns,
   isFinalAnswer,
@@ -44,11 +46,11 @@ const agentToolUseIds = computed(() => {
 const toolResultMap = computed(() => {
   const map = new Map<
     string,
-    { content: unknown; isError: boolean; outcome?: import('@/types').ToolOutcome }
+    Extract<UIMessage, { type: 'tool_result' }>
   >()
   messages.value.forEach(msg => {
     if (msg.type === 'tool_result') {
-      map.set(msg.toolUseId, { content: msg.content, isError: msg.isError, outcome: msg.outcome })
+      map.set(msg.toolUseId, msg)
     }
   })
   return map
@@ -63,6 +65,18 @@ const toolUseMap = computed(() => {
     }
   })
   return map
+})
+
+const savedReadFilePreviews = computed(() => {
+  const previews = new Map<string, GalleryImage[]>()
+  for (const message of chatStore.currentSession?.messages || []) {
+    if (message.role !== 'tool' || message.toolName !== 'read_file' || !message.toolCallId) continue
+    const images = message.contentBlocks?.flatMap(block => block.type === 'image' && block.source?.data
+      ? [{ src: base64ToDataUrl(block.source.data, block.source.media_type), name: '读取的图片' }]
+      : [])
+    if (images?.length) previews.set(message.toolCallId, images)
+  }
+  return previews
 })
 
 // 增强的消息列表，将 tool_result 数据注入到 tool_use 中。
@@ -98,11 +112,20 @@ const enhancedMessages = computed(() => {
       }
       Object.assign(cached, msg)
       const result = toolResultMap.value.get(msg.toolUseId)
+      if (cached.type === 'tool_use' && msg.toolName === 'read_file') {
+        const previews = readFilePreviews(result?.content)
+        const inputPath = (msg.input as { path?: unknown } | undefined)?.path
+        const name = typeof inputPath === 'string' ? fileName(inputPath) : undefined
+        cached.imagePreviews = previews.length ? previews : savedReadFilePreviews.value.get(msg.toolUseId)?.map(image => ({
+          ...image, name: name || image.name,
+        }))
+      }
       if (result) {
         Object.assign(cached, msg, {
           result: result.content,
           resultError: result.isError,
           resultOutcome: result.outcome,
+          screenshots: result.screenshots,
         })
         nextItems.push(cached)
         return
@@ -110,6 +133,7 @@ const enhancedMessages = computed(() => {
       if ('result' in cached) delete (cached as any).result
       if ('resultError' in cached) delete (cached as any).resultError
       if ('resultOutcome' in cached) delete (cached as any).resultOutcome
+      if (cached.type === 'tool_use') delete cached.screenshots
       nextItems.push(cached)
       return
     }
@@ -204,6 +228,7 @@ const streamingVerb = computed(() => {
       bash: '正在执行命令',
       agent: 'Agent 执行中',
       image_gen: '正在生成图片',
+      browser_verify: '正在验证页面',
     }
     return verbs[active.toolName] || `正在执行 ${active.toolName}`
   }
@@ -390,6 +415,7 @@ onBeforeUnmount(() => {
         >
           <TurnActivityGroup v-if="item.type === 'turn_activity_group'" :group="item" />
           <ToolActivityGroup v-else-if="item.type === 'tool_activity_group'" :group="item" />
+          <ImageViewGroup v-else-if="item.type === 'image_view_group'" :group="item" />
           <MessageItem v-else :message="item" :file-changes="fileChangesByAnswer.get(item.id)" />
         </div>
         <div v-if="showThinkingIndicator" class="chat-list__row">

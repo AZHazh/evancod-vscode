@@ -10,6 +10,7 @@ tsconfig.node.json
 
 # 文档（大量 PHASE*/WEBVIEW* 等过程文档，无需打包）
 *.md
+!resources/skills/frontend-verification/SKILL.md
 docs/**
 src/docs/**
 
@@ -43,3 +44,5 @@ scripts/**
 # 其它杂项
 .gitignore
 .prettierignore
+webview-dev.log
+webview-dev.err.log

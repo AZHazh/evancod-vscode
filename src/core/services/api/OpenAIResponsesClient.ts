@@ -1,7 +1,7 @@
 import type { Message, TokenUsage } from '../../../types'
 import { getModelMaxOutputTokens } from '../../../utils/model/modelTokens'
 import { resolveOpenAIReasoningEffort } from '../../../utils/thinking'
-import { sanitizeToolMessageSequence } from './toolMessageSanitizer'
+import { sanitizeToolMessageSequence, toolImageBlocks } from './toolMessageSanitizer'
 import {
   fetchOpenAIRequest,
   createFetchError,
@@ -19,16 +19,26 @@ import {
 } from './shared'
 
 export class OpenAIResponsesClient implements ApiClient {
-  constructor(private config: ApiClientConfig) {}
+  private structuredToolImages: boolean
+
+  constructor(private config: ApiClientConfig) {
+    this.structuredToolImages = !config.provider.baseUrl ||
+      /^https:\/\/api\.openai\.com(?:\/|$)/i.test(config.provider.baseUrl) ||
+      Boolean(config.provider.modelCapabilities?.[config.model]?.includes('structured_tool_images'))
+  }
 
   async sendMessage(messages: Message[]): Promise<string> {
-    const response = await this.fetchJson('/v1/responses', {
+    const send = () => this.fetchJson('/v1/responses', {
       model: this.config.model,
-      input: this.config.systemPrompt ? `${this.config.systemPrompt}\n\n${convertResponsesInput(messages)}` : convertResponsesInput(messages),
+      instructions: this.config.systemPrompt,
+      input: convertResponsesInputItems(messages, this.structuredToolImages),
       max_output_tokens: this.config.maxTokens ?? getModelMaxOutputTokens(this.config.model).default,
       temperature: this.config.temperature ?? 1,
     })
-
+    const response = await send().catch(error => {
+      if (!this.useStringToolOutput(error)) throw error
+      return send()
+    })
     return extractResponsesText(response)
   }
 
@@ -44,7 +54,7 @@ export class OpenAIResponsesClient implements ApiClient {
     const requestBody: any = {
       model: this.config.model,
       // 结构化 input 数组，承载文本 / 工具调用 / 工具结果
-      input: convertResponsesInputItems(messages),
+      input: convertResponsesInputItems(messages, this.structuredToolImages),
       max_output_tokens: this.config.maxTokens ?? getModelMaxOutputTokens(this.config.model).default,
       temperature: this.config.temperature ?? 1,
       stream: true,
@@ -346,13 +356,15 @@ export class OpenAIResponsesClient implements ApiClient {
     }
     }
 
-    try {
-      return await withStreamRetry(attempt, {
+    const send = () => withStreamRetry(attempt, {
         signal: options?.signal,
         onRetry: options?.onRetry,
         hasStreamedContent: () => streamedContent,
       })
+    for (;;) try {
+      return await send()
     } catch (error) {
+      if (!streamedContent && this.useStringToolOutput(error)) continue
       // 一些兼容中转支持 effort，却尚未支持 summary，且既可能返回 HTTP 400，
       // 也可能在 HTTP 200 的 SSE 中发送 response.failed。尚未输出内容时可安全降级。
       if (
@@ -362,14 +374,17 @@ export class OpenAIResponsesClient implements ApiClient {
       ) {
         reasoningSummaryEnabled = false
         console.warn('[OpenAIResponsesClient] 上游不支持 reasoning.summary，已降级重试')
-        return withStreamRetry(attempt, {
-          signal: options?.signal,
-          onRetry: options?.onRetry,
-          hasStreamedContent: () => streamedContent,
-        })
+        continue
       }
       throw error
     }
+  }
+
+  private useStringToolOutput(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error)
+    if (!this.structuredToolImages || !/output/i.test(message) || !/expected.*string|must be.*string|string.*array|cannot unmarshal array/i.test(message)) return false
+    this.structuredToolImages = false
+    return true
   }
 
   async testConnection(): Promise<boolean> {
@@ -411,30 +426,29 @@ function isUnsupportedReasoningSummaryError(error: unknown): boolean {
   )
 }
 
-function convertResponsesInput(messages: Message[]): string {
-  return messages
-    .filter(message => message.role !== 'tool')
-    .map(message => `${message.role}: ${message.content}`)
-    .join('\n\n')
-}
-
 /**
  * 把内部 Message[] 转成 OpenAI Responses API 的结构化 `input` 数组。
  *
- * 相比旧的 convertResponsesInput（拍平成一段纯文本），结构化 input 是承载
- * 工具调用/工具结果的前提：
+ * 工具调用与结果使用配对的结构化项：
  *  - assistant 的 tool_use → `function_call` item（arguments 为 JSON 字符串）
  *  - tool 结果 → `function_call_output` item（用 call_id 与上面对应）
  *  - user/assistant 文本 → message item，多模态图片走 input_image
  *
  * system prompt 不进 input，改由顶层 `instructions` 字段承载（Responses 规范）。
  */
-function convertResponsesInputItems(rawMessages: Message[]): any[] {
+function convertResponsesInputItems(rawMessages: Message[], structuredToolImages: boolean): any[] {
   // 兜底修复未配对的 function_call / function_call_output，否则 Responses 直接 400
   const messages = sanitizeToolMessageSequence(rawMessages)
   const items: any[] = []
+  let toolImages: NonNullable<Message['contentBlocks']> = []
+  const flushToolImages = () => {
+    if (!toolImages.length) return
+    items.push({ role: 'user', content: buildResponsesUserContent({ contentBlocks: toolImages, content: '' }) })
+    toolImages = []
+  }
 
   for (const message of messages) {
+    if (message.role !== 'tool') flushToolImages()
     if (message.role === 'system') {
       // system 由顶层 instructions 承载，这里跳过
       continue
@@ -442,12 +456,16 @@ function convertResponsesInputItems(rawMessages: Message[]): any[] {
 
     if (message.role === 'tool') {
       // 工具执行结果：Responses 用独立的 function_call_output item，
-      // 通过 call_id 与前面的 function_call 对应。output 必须是字符串。
+      // 通过 call_id 与前面的 function_call 对应。
+      const imageBlocks = toolImageBlocks(message)
       items.push({
         type: 'function_call_output',
         call_id: message.toolCallId || '',
-        output: stringifyToolResultContent(message.content),
+        output: structuredToolImages && imageBlocks.length
+          ? buildResponsesUserContent(message)
+          : stringifyToolResultContent(message.content),
       })
+      if (!structuredToolImages) toolImages.push(...imageBlocks)
       continue
     }
 
@@ -480,6 +498,7 @@ function convertResponsesInputItems(rawMessages: Message[]): any[] {
     })
   }
 
+  flushToolImages()
   return items
 }
 
@@ -487,13 +506,14 @@ function convertResponsesInputItems(rawMessages: Message[]): any[] {
  * 构造 Responses user 消息的 content 数组。
  * 纯文本时用 input_text；带 contentBlocks 时把 image 转成 input_image（data URL）。
  */
-function buildResponsesUserContent(message: Message): any[] {
+function buildResponsesUserContent(message: Pick<Message, 'content' | 'contentBlocks'>): any[] {
   if (message.contentBlocks?.length) {
     return message.contentBlocks.map(block => {
       if (block.type === 'image' && block.source) {
         return {
           type: 'input_image',
           image_url: `data:${block.source.media_type};base64,${block.source.data}`,
+          detail: 'auto',
         }
       }
       return { type: 'input_text', text: block.text ?? '' }

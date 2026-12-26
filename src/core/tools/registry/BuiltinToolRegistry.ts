@@ -31,6 +31,7 @@ import { ToolRegistry, type ToolCapability, type ToolContext } from './ToolRegis
 import type { PlanModeManager } from '../../../services/plan/PlanModeManager'
 import { ReadToolResultTool } from '../execution/ReadToolResultTool'
 import { getToolResultArchiveDirectory } from '../execution/toolResultContext'
+import { BrowserVerifyTool } from '../browser/BrowserVerifyTool'
 
 interface BuiltinToolOptions {
   name: string
@@ -168,6 +169,15 @@ export function createBuiltinToolRegistry(): ToolRegistry {
     category: 'web',
     capabilities: ['read', 'network'],
     create: () => new WebFetchTool(),
+  })
+  registerBuiltin(registry, {
+    name: 'browser_verify',
+    description: '验证本地页面、诊断渲染状态或接收临时验证脚本的截图。',
+    category: 'web',
+    capabilities: ['execute', 'network'],
+    create: context => context === metadataContext || context.browserManager
+      ? new BrowserVerifyTool(context.browserManager, context.browserTask, context.toolResultArchiveDirectory)
+      : undefined,
   })
   registerBuiltin(registry, {
     name: 'web_search',

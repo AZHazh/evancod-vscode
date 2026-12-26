@@ -46,7 +46,7 @@ export function prepareSessionForPersistence(session: Session): Session {
       ...message,
       attachments,
       contentBlocks: message.contentBlocks
-        ?.filter(block => !canRebuildImageBlocks || block.type !== 'image')
+        ?.filter(block => block.type !== 'image' || (!canRebuildImageBlocks && !message.screenshots?.length))
         .map(cloneContentBlock),
     }
   })
