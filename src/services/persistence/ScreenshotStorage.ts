@@ -1,48 +1,36 @@
-import { createHash, randomUUID } from 'crypto'
 import * as fs from 'fs/promises'
 import * as path from 'path'
-import type { ScreenshotRef } from '../../../types'
+import { randomUUID } from 'node:crypto'
+import type { ScreenshotRef } from '../../types'
 
 const imageId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 
+/** 新预览和历史截图共享已有的按会话读取、缩略图与清理通道。 */
 export class ScreenshotStorage {
   private readonly directory: string
-  private readonly files = new Map<string, Omit<ScreenshotRef, 'label' | 'step' | 'failure'>>()
 
   constructor(archiveDirectory: string) {
     this.directory = path.join(archiveDirectory, 'screenshots')
   }
 
-  async save(
-    png: Buffer,
-    label: string,
-    step: number,
-    signal: AbortSignal,
-    failure = false
-  ): Promise<ScreenshotRef> {
+  async save(png: Buffer, label: string, signal: AbortSignal): Promise<ScreenshotRef> {
     signal.throwIfAborted()
-    const digest = createHash('sha256').update(png).digest('hex')
-    let file = this.files.get(digest)
-    if (!file) {
-      file = {
-        id: randomUUID(),
-        mime: 'image/png',
-        width: png.readUInt32BE(16),
-        height: png.readUInt32BE(20),
-      }
-      const target = this.filePath(file.id)
-      const temporary = `${target}.tmp`
-      await fs.mkdir(this.directory, { recursive: true })
-      try {
-        await fs.writeFile(temporary, png, { flag: 'wx', signal })
-        signal.throwIfAborted()
-        await fs.rename(temporary, target)
-        this.files.set(digest, file)
-      } finally {
-        await fs.rm(temporary, { force: true }).catch(() => undefined)
-      }
+    if (png.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452')
+      throw new Error('无效 PNG')
+    const width = png.readUInt32BE(16)
+    const height = png.readUInt32BE(20)
+    if (!width || !height || width > 2560 || height > 1600) throw new Error('无效截图尺寸')
+    const id = randomUUID()
+    const target = this.filePath(id)
+    await fs.mkdir(this.directory, { recursive: true })
+    try {
+      await fs.writeFile(target, png, { flag: 'wx', signal })
+      signal.throwIfAborted()
+      return { id, label, step: 1, mime: 'image/png', width, height, presentation: 'result' }
+    } catch (error) {
+      await fs.rm(target, { force: true }).catch(() => undefined)
+      throw error
     }
-    return { ...file, label, step, failure: failure || undefined }
   }
 
   async read(id: string): Promise<Buffer> {
@@ -52,12 +40,6 @@ export class ScreenshotStorage {
   private filePath(id: string): string {
     if (!imageId.test(id)) throw new Error('无效的截图 ID')
     return path.join(this.directory, `${id}.png`)
-  }
-
-  async discard(): Promise<void> {
-    await Promise.allSettled(
-      [...this.files.values()].map(file => fs.rm(this.filePath(file.id), { force: true }))
-    )
   }
 
   async deleteSessionImages(): Promise<void> {

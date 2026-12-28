@@ -129,7 +129,6 @@ export interface ToolResult {
 
   /** 工具失败时的语义分类，供 UI 区分无结果、拒绝、可重试和真正失败。 */
   outcome?: ToolOutcome
-
   screenshots?: ScreenshotRef[]
 
   /**

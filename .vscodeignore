@@ -1,5 +1,7 @@
 # 源码与构建配置（运行时只需 out/ 编译产物）
 src/**
+# tsc 不清除旧版本已编译的浏览器工具
+out/core/tools/browser/**
 tsconfig.json
 tsconfig.node.json
 .eslintrc.json
@@ -10,7 +12,6 @@ tsconfig.node.json
 
 # 文档（大量 PHASE*/WEBVIEW* 等过程文档，无需打包）
 *.md
-!resources/skills/frontend-verification/SKILL.md
 docs/**
 src/docs/**
 

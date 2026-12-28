@@ -31,7 +31,7 @@ const images = computed<GalleryImage[]>(() =>
 )
 const heading = computed(
   () =>
-    `${props.group.images.every(item => item.screenshot) ? '已截取' : '共'} ${images.value.length} 张图像`
+    `${props.group.diagnostic ? '过程记录' : props.group.images.every(item => item.screenshot) ? '已截取' : '共'} ${images.value.length} 张图像`
 )
 
 function request(index: number, size: 'original' | 'thumbnail') {

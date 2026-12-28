@@ -6,6 +6,11 @@ export interface ScreenshotRef {
   width: number
   height: number
   failure?: boolean
+  /** 诊断图仅在工具详情中展示。相同场景保留最近一次有效截图。 */
+  presentation?: 'diagnostic' | 'result'
+  scene?: string
+  fingerprint?: string
+  repeated?: boolean
 }
 
 export interface ContentBlock {

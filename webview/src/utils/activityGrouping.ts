@@ -5,11 +5,13 @@ export interface ToolActivityGroup {
   id: string
   type: 'tool_activity_group'
   messages: UIMessage[]
+  details?: ImageViewGroup
 }
 
 export interface ImageViewGroup {
   id: string
   type: 'image_view_group'
+  diagnostic?: boolean
   images: Array<{ label: string; screenshot?: ScreenshotRef; inline?: GalleryImage }>
 }
 
@@ -25,8 +27,54 @@ export function readFilePreviews(result: unknown): GalleryImage[] {
   } catch { return [] }
 }
 
+type CaptureMessage = Extract<UIMessage, { type: 'tool_use' | 'tool_result' }>
+
+// 从后向前选取每轮、每个场景最后的有效结果。重新打开会话时也按同一规则投影。
+function visibleScreenshots(messages: UIMessage[]) {
+  const selected = new Set<ScreenshotRef>()
+  const scenes = new Set<string>()
+  const seen = new Set<string>()
+  const inputs = new Map(messages.flatMap(message => message.type === 'tool_use'
+    ? [[message.toolUseId, message.input] as const] : []))
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message.type === 'user_text' || (message.type === 'assistant_text' && message.phase === 'final')) {
+      scenes.clear()
+      seen.clear()
+    }
+    if (message.type !== 'tool_use' && message.type !== 'tool_result') continue
+    if (!message.screenshots?.length) continue
+    const failed = message.type === 'tool_result'
+      ? message.isError
+      : message.executionStatus === 'failed' || message.executionStatus === 'cancelled' ||
+        ('resultError' in message && message.resultError)
+    if (failed) continue
+    const input = inputs.get(message.toolUseId) as { steps?: Array<{ action?: string }> } | undefined
+    for (const image of [...message.screenshots].reverse()) {
+      if (image.failure || image.presentation === 'diagnostic') continue
+      // 旧版单独截图也标作 passed，缺少内容断言的记录只留在详情。
+      if (!image.presentation && Array.isArray(input?.steps) &&
+        !input.steps.slice(0, image.step - 1).some(step =>
+          ['assertVisible', 'assertText', 'assertCount', 'assertSize', 'assertNoOverflow'].includes(step?.action || '')
+        )) continue
+      if (image.scene && scenes.has(image.scene)) continue
+      if (image.scene) scenes.add(image.scene)
+      const key = image.fingerprint || image.id
+      if (seen.has(key)) continue
+      seen.add(key)
+      selected.add(image)
+    }
+  }
+  return selected
+}
+
+function captures(message: CaptureMessage) {
+  return message.screenshots?.map(screenshot => ({ label: screenshot.label, screenshot })) || []
+}
+
 /** 只投影展示，保留原始工具、结果及授权记录；正文和交互始终是分组边界。 */
 export function groupToolActivity(messages: UIMessage[]): ActivityItem[] {
+  const visible = visibleScreenshots(messages)
   const items: ActivityItem[] = []
   let group: ToolActivityGroup | undefined
   let images: ImageViewGroup | undefined
@@ -39,7 +87,8 @@ export function groupToolActivity(messages: UIMessage[]): ActivityItem[] {
   for (const message of messages) {
     if (message.type === 'permission_request') continue
     if (message.type === 'tool_use' || message.type === 'tool_result') {
-      const captured = message.screenshots?.map(screenshot => ({ label: screenshot.label, screenshot })) || []
+      const all = captures(message)
+      const captured = all.filter(image => visible.has(image.screenshot))
       const read = message.type === 'tool_use' && message.toolName === 'read_file'
         ? (message.imagePreviews ?? readFilePreviews('result' in message ? message.result : undefined))
           .map(inline => ({ label: inline.name, inline }))
@@ -55,6 +104,15 @@ export function groupToolActivity(messages: UIMessage[]): ActivityItem[] {
         items.push(group)
       }
       group.messages.push(message)
+      for (const image of all) {
+        if (visible.has(image.screenshot)) continue
+        group.details ??= {
+          id: `details:${group.id}`, type: 'image_view_group', diagnostic: true, images: [],
+        }
+        if (!group.details.images.some(item => item.screenshot?.id === image.screenshot.id)) {
+          group.details.images.push(image)
+        }
+      }
     } else {
       flushImages()
       group = undefined
@@ -105,6 +163,7 @@ export function summarizeToolActivity(messages: UIMessage[]) {
     agent: 'Agent',
     image_gen: '图片',
     browser_verify: '页面验证',
+    visual_preview: '效果预览',
   }
   for (const tool of tools) {
     const label = labels[tool.toolName] || (tool.toolName.startsWith('task_') ? '任务' : tool.toolName)

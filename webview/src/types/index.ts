@@ -141,6 +141,10 @@ export interface ScreenshotRef {
   width: number
   height: number
   failure?: boolean
+  presentation?: 'diagnostic' | 'result'
+  scene?: string
+  fingerprint?: string
+  repeated?: boolean
 }
 
 export interface VerificationImageRequest {

@@ -129,6 +129,7 @@ const title = computed(() => {
     image_gen: 'Image',
     web_fetch: 'Fetch',
     browser_verify: '页面验证',
+    visual_preview: '效果预览',
     web_search: 'Search',
     git_status: 'Git Status',
     git_diff: 'Git Diff',

@@ -79,7 +79,7 @@ test('keeps streamed IDs and promotes only a successful final segment', () => {
   assert.equal(isFinalAnswer(store.uiMessages[3]), true)
 })
 
-test('keeps verification screenshots with the final answer and drops stale image responses', () => {
+test('keeps failed batches in tool details and drops stale image responses', () => {
   const screenshots = ['list', 'dialog', 'failure'].map((id, step) => ({
     id, label: id, step: step + 1, mime: 'image/png' as const, width: 1280, height: 800,
   }))
@@ -89,9 +89,10 @@ test('keeps verification screenshots with the final answer and drops stale image
   emit({ type: 'message_complete', completed: true })
   const transcript = [...store.uiMessages]
   const items = groupCompletedTurns(groupToolActivity(transcript), false)
-  const gallery = items.find(item => item.type === 'image_view_group')
-  assert.deepEqual(gallery?.images.map(image => image.screenshot?.id), ['list', 'dialog', 'failure'])
-  assert.equal(items.at(-2)?.id, gallery?.id)
+  assert.equal(items.some(item => item.type === 'image_view_group'), false)
+  const activity = items.find(item => item.type === 'turn_activity_group')
+  const details = activity?.items.find(item => item.type === 'tool_activity_group')?.details
+  assert.deepEqual(details?.images.map(image => image.screenshot?.id), ['list', 'dialog', 'failure'])
   store.requestVerificationImage('list', 'thumbnail')
   const request = posted.at(-1).data
   send('session.restored', { session: session('other') })
@@ -105,6 +106,33 @@ test('keeps verification screenshots with the final answer and drops stale image
   send('verification.image.response', posted.at(-1).data)
   assert.equal(store.verificationImage('failure', 'original'), null)
   assert.deepEqual(store.uiMessages.find(item => item.type === 'tool_result')?.screenshots, screenshots)
+})
+
+test('keeps only the latest ready scene, de-duplicates images and resets selection for a new turn', () => {
+  const shot = (id: string, scene: string, fingerprint: string, diagnostic = false): UIMessage => ({
+    id, type: 'tool_use', toolName: 'browser_verify', toolUseId: id, timestamp: 1, input: {},
+    screenshots: [{
+      id, label: id, step: 1, mime: 'image/png', width: 640, height: 400,
+      presentation: diagnostic ? 'diagnostic' : 'result', scene, fingerprint,
+    }],
+  })
+  const messages: UIMessage[] = [
+    shot('loading', 'list', '0', true),
+    shot('initial', 'list', '1'),
+    shot('repeat', 'other', '2'),
+    shot('complete', 'list', '2'),
+    shot('dialog', 'dialog', '3'),
+    shot('failed', 'list', '4', true),
+  ]
+  const images = (source: UIMessage[]) => groupToolActivity(source).flatMap(item =>
+    item.type === 'image_view_group' ? item.images.map(img => img.screenshot?.id) : [])
+  assert.deepEqual(images(messages), ['complete', 'dialog'])
+  assert.deepEqual(images(JSON.parse(JSON.stringify(messages))), ['complete', 'dialog'])
+  assert.deepEqual(images([...messages, { id: 'new', type: 'user_text', timestamp: 3, content: 'retry' },
+    shot('next', 'list', '2')]), ['complete', 'dialog', 'next'])
+  const legacy = { ...shot('old', 'page', '5'), input: { steps: [{action: 'screenshot'}] } }
+  if (legacy.type === 'tool_use') delete legacy.screenshots![0].presentation
+  assert.deepEqual(images([legacy]), [])
 })
 
 test('completed turns collapse independently with frozen duration and the final answer outside', () => {

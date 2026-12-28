@@ -96,6 +96,11 @@ function append(text: string) {
     const toolUseId = 'verify-browser'
     const transcript: UIMessage[] = [
       { id: 'verify-user', type: 'user_text', content: '给我看页面截图', timestamp: 1 },
+      { id: 'diagnose', type: 'tool_use', toolUseId: 'probe', toolName: 'browser_verify', input: {}, timestamp: 1 },
+      { id: 'diagnose-result', type: 'tool_result', toolUseId: 'probe', content: '等待数据', isError: true, timestamp: 1,
+        screenshots: [{ id: 'probe-image', label: '诊断', step: 1, mime: 'image/png', width: 1280, height: 800,
+          presentation: 'diagnostic' }],
+      },
       { id: toolUseId, type: 'tool_use', toolUseId, toolName: 'browser_verify', input: {}, timestamp: 2 },
       { id: `${toolUseId}:result`, type: 'tool_result', toolUseId, content: '已截图', isError: false, timestamp: 3,
         screenshots: ['列表', '弹窗', '导入'].map((label, index) => ({

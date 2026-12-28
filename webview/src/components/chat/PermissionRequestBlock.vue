@@ -25,7 +25,9 @@ const inputRecord = computed(() =>
     : null
 )
 const command = computed(() =>
-  typeof inputRecord.value?.command === 'string' ? inputRecord.value.command : ''
+  props.toolName === 'visual_preview' && typeof inputRecord.value?.script === 'string'
+    ? inputRecord.value.script
+    : typeof inputRecord.value?.command === 'string' ? inputRecord.value.command : ''
 )
 const filePath = computed(() =>
   typeof inputRecord.value?.file_path === 'string' ? inputRecord.value.file_path : undefined
@@ -54,6 +56,7 @@ const actionLabel = computed(() => {
   if (isWriteLike.value) return '准备写入文件'
   if (isEditLike.value) return '准备更新文件'
   if (isDeleteLike.value) return '准备删除文件'
+  if (props.toolName === 'visual_preview') return '运行本地 Node 脚本并截图'
   if (command.value) return '准备运行命令'
   return `允许 ${props.toolName} 继续`
 })

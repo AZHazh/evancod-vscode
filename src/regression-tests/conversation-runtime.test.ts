@@ -8,7 +8,6 @@ import type { QueryEngine } from '../core/engine/QueryEngine'
 import { OpenAIResponsesClient } from '../core/services/api/OpenAIResponsesClient'
 import type { AgentServerEvent } from '../types/messages'
 import { prepareSessionForPersistence } from '../services/persistence/sessionSerialization'
-import { BrowserManager } from '../core/tools/browser/BrowserManager'
 
 const loader = Module as unknown as { _load: (id: string, ...args: unknown[]) => unknown }
 const originalLoad = loader._load
@@ -48,34 +47,35 @@ function fixture() {
 }
 
 describe('provider independent conversation lifecycle', () => {
-  it('includes frontend verification rules only when the browser tool is available', async () => {
-    const browserManager = new BrowserManager()
+  it('omits the retired browser tool and keeps workspace image reads', () => {
     type Config = ConstructorParameters<typeof QueryEngineConstructor>[0]
-    type EngineState = { requestSystemPrompt: string; getAvailableToolDefinitions(): { name: string }[] }
+    type EngineState = { requestSystemPrompt: string; tools: { name: string; description: string }[] }
+    for (const mode of ['auto', 'always', 'off']) {
+      const legacy = { frontendVerificationMode: mode, browserManager: {} }
+      const engine = new QueryEngineConstructor({
+        cwd: '/workspace', model: 'test-model', messages: [],
+        provider: { apiFormat: 'openai_chat', apiKey: 'mock', models: {} } as Config['provider'],
+        ...legacy,
+      }) as unknown as EngineState
+      assert.ok(!engine.tools.some(tool => tool.name === 'browser_verify'))
+      assert.match(engine.tools.find(tool => tool.name === 'read_file')!.description, /PNG/)
+      assert.doesNotMatch(engine.requestSystemPrompt, /browser_verify|frontend-verification|前端验证模式|prepareScript/)
+      assert.match(engine.requestSystemPrompt, /只在用户明确要求浏览器操作或截图时/)
+      assert.ok(!engine.tools.some(tool => tool.name === 'visual_preview'))
+    }
+  })
+
+  it('offers one visual preview only to the main writable engine with shell access', () => {
+    type Config = ConstructorParameters<typeof QueryEngineConstructor>[0]
     const inspect = (extra: Partial<Config>) => new QueryEngineConstructor({
-      cwd: '/workspace', model: 'test-model', messages: [], browserManager,
+      cwd: '/workspace', model: 'test-model', messages: [], toolResultStorageRoot: '/archive',
       provider: { apiFormat: 'openai_chat', apiKey: 'mock', models: {} } as Config['provider'],
       ...extra,
-    }) as unknown as EngineState
-
-    try {
-      const automatic = inspect({})
-      assert.ok(automatic.getAvailableToolDefinitions().some(tool => tool.name === 'browser_verify'))
-      assert.match(automatic.requestSystemPrompt, /前端验证模式 auto/)
-      assert.match(automatic.requestSystemPrompt, /如果打开页面可能改变你的结论，主动用 browser_verify/)
-      assert.match(automatic.requestSystemPrompt, /现有证据已经能回答用户的问题，可以直接结束验证/)
-      assert.match(automatic.requestSystemPrompt, /独有控件或数据行/)
-      assert.match(automatic.requestSystemPrompt, /prepareScript.*bash.*importScreenshots/)
-      assert.match(automatic.requestSystemPrompt, /单个 404 不能确定后端未启动/)
-      assert.match(inspect({ frontendVerificationMode: 'always' }).requestSystemPrompt, /涉及可见界面改动至少检查实际渲染/)
-      assert.match(inspect({ frontendVerificationMode: 'off' }).requestSystemPrompt, /只在用户本轮明确要求/)
-      for (const restricted of [inspect({ readOnly: true }), inspect({ permissionMode: 'plan' }), inspect({ browserManager: undefined })]) {
-        assert.equal(restricted.getAvailableToolDefinitions().some(tool => tool.name === 'browser_verify'), false)
-        assert.doesNotMatch(restricted.requestSystemPrompt, /前端验证模式/)
-      }
-    } finally {
-      await browserManager.dispose()
-    }
+    }) as unknown as { requestSystemPrompt: string; tools: {name:string}[] }
+    const main = inspect({})
+    assert.ok(main.tools.some(tool => tool.name === 'visual_preview'))
+    assert.match(main.requestSystemPrompt, /一次 visual_preview 收尾/)
+    assert.ok(!inspect({readOnly:true}).tools.some(tool => tool.name === 'visual_preview'))
   })
 
   it('preserves serialized Responses prefixes across engine recreation and task changes', async () => {

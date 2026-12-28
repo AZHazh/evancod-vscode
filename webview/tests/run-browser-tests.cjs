@@ -12,37 +12,6 @@ async function main() {
   const server = http.createServer(async (request, response) => {
     try {
       const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
-      if (pathname === '/verification-redirect') {
-        response.writeHead(302, { Location: 'https://example.invalid/' }).end()
-        return
-      }
-      if (pathname === '/verification-error') {
-        response.writeHead(500, { 'Content-Type': 'text/html' }).end('<h1>Test server error</h1>')
-        return
-      }
-      if (pathname === '/verification-spa') {
-        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
-          <body><script>
-            if (location.hash.startsWith('#/orders')) {
-              setTimeout(() => document.body.innerHTML = '<h1>订单列表</h1><button>查询</button>', 350)
-            } else if (location.hash === '#/restricted') {
-              document.body.innerHTML = '<h1>errorPromptMessage.noPermission</h1>'
-            } else {
-              location.hash = '/'
-              console.warn('No match found for location with path "/private-test"')
-            }
-          </script></body>`)
-        return
-      }
-      if (pathname === '/verification-data') {
-        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
-          <h1>异步列表</h1><ul></ul>
-          <button onclick="setTimeout(() => document.querySelector('ul').innerHTML = '<li>延迟数据</li>', 250)">加载</button>
-          <button onclick="fetch('/verification-error')">请求失败</button>
-          <button onclick="localStorage.setItem('isolated', 'written'); document.querySelector('output').textContent = 'written'">写入</button>
-          <output></output><script>document.querySelector('output').textContent = localStorage.getItem('isolated') || 'empty'</script>`)
-        return
-      }
       if (pathname === '/panel.html' || pathname === '/chat.html') {
         // 模拟宿主：文档位置与扩展资源目录不同，脚本使用绝对资源 URI。
         const page = pathname === '/chat.html' ? 'chat-scroll.html' : 'diagram-preview.html'
@@ -298,6 +267,7 @@ async function main() {
     console.log('PASS：总结下方显示文件卡片、五张卡片高度、内部滚动和外部绝对路径打开请求')
     await evaluate('window.scrollHarness.loadVerification()')
     await until(() => evaluate('document.querySelectorAll(".image-view-group img").length === 3'), '三个截图缩略图')
+    assert.equal(await evaluate('window.scrollHarness.posted.some(r => r.type === "verification.image.request" && r.data.imageId === "probe-image")'), false)
     assert.equal(await evaluate('window.scrollHarness.posted.filter(r => r.type === "verification.image.request" && r.data.size === "original").length'), 0)
     await page.getByRole('button', { name: '列表 · 第 1 步' }).click()
     await until(() => evaluate('Boolean(document.querySelector(".gallery-overlay .gallery-meta button"))'), '按需打开原图')
@@ -312,7 +282,7 @@ async function main() {
     assert.equal(await page.locator('.image-view-group img').count(), 3)
     assert.deepEqual(browserErrors, [])
     console.log('PASS：聊天截图展示、按需加载、键盘切换、折叠与保存消息')
-    await require('./verification-tool.cjs').testBrowserVerification(origin, output)
+    await require('./visual-preview.cjs').test(output)
   } finally {
     await browser?.close()
     if (server.listening) await new Promise(resolve => server.close(resolve))

@@ -162,6 +162,7 @@ const activityItems = computed(() => {
     const cached = activityCache.get(item.id)
     if (cached) {
       cached.messages = item.messages
+      cached.details = item.details
       return cached
     }
     const group = reactive(item)
@@ -229,6 +230,7 @@ const streamingVerb = computed(() => {
       agent: 'Agent 执行中',
       image_gen: '正在生成图片',
       browser_verify: '正在验证页面',
+      visual_preview: '正在截取实际效果',
     }
     return verbs[active.toolName] || `正在执行 ${active.toolName}`
   }

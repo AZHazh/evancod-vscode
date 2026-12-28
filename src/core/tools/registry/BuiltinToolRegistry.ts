@@ -30,8 +30,8 @@ import type { Tool } from '../base/Tool'
 import { ToolRegistry, type ToolCapability, type ToolContext } from './ToolRegistry'
 import type { PlanModeManager } from '../../../services/plan/PlanModeManager'
 import { ReadToolResultTool } from '../execution/ReadToolResultTool'
+import { VisualPreviewTool } from '../preview/VisualPreviewTool'
 import { getToolResultArchiveDirectory } from '../execution/toolResultContext'
-import { BrowserVerifyTool } from '../browser/BrowserVerifyTool'
 
 interface BuiltinToolOptions {
   name: string
@@ -122,6 +122,14 @@ export function createBuiltinToolRegistry(): ToolRegistry {
     create: context => new BashTool(context.cwd),
   })
   registerBuiltin(registry, {
+    name: 'visual_preview',
+    description: '执行本地 Node 脚本，用 Playwright 截取一张最终效果图。',
+    category: 'command',
+    capabilities: ['execute', 'network'],
+    create: context => new VisualPreviewTool(context.cwd, context.toolResultArchiveDirectory ||
+      getToolResultArchiveDirectory(context.cwd, context.sessionId)),
+  })
+  registerBuiltin(registry, {
     name: 'list_directory',
     description: '列出目录中的文件和子目录。',
     category: 'search',
@@ -169,15 +177,6 @@ export function createBuiltinToolRegistry(): ToolRegistry {
     category: 'web',
     capabilities: ['read', 'network'],
     create: () => new WebFetchTool(),
-  })
-  registerBuiltin(registry, {
-    name: 'browser_verify',
-    description: '验证本地页面、诊断渲染状态或接收临时验证脚本的截图。',
-    category: 'web',
-    capabilities: ['execute', 'network'],
-    create: context => context === metadataContext || context.browserManager
-      ? new BrowserVerifyTool(context.browserManager, context.browserTask, context.toolResultArchiveDirectory)
-      : undefined,
   })
   registerBuiltin(registry, {
     name: 'web_search',

@@ -5,6 +5,7 @@ import type { ToolActivityGroup } from '@/utils/activityGrouping'
 import { summarizeToolActivity } from '@/utils/activityGrouping'
 import { useChatStore } from '@/stores/chat'
 import MessageItem from './MessageItem.vue'
+import ImageViewGroup from './ImageViewGroup.vue'
 
 const props = defineProps<{ group: ToolActivityGroup }>()
 const chatStore = useChatStore()
@@ -51,6 +52,7 @@ const state = computed(() => {
     </button>
     <div v-if="expanded" class="tool-activity__details">
       <MessageItem v-for="message in group.messages" :key="message.id" :message="message" />
+      <ImageViewGroup v-if="group.details" :group="group.details" />
     </div>
   </section>
 </template>

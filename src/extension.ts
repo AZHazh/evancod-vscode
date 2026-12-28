@@ -58,7 +58,7 @@ let agentDefinitionStore: AgentDefinitionStore
  * @param context - VSCode 扩展上下文，用于注册资源和订阅事件
  */
 export async function activate(context: vscode.ExtensionContext) {
-  console.log('Evancod extension is now active!')
+  console.log(`Evancod ${context.extension.packageJSON.version} activated`)
   const isDevelopment = context.extensionMode === vscode.ExtensionMode.Development
   const logPath = initializePerformanceLogger(
     vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
@@ -324,7 +324,11 @@ export async function deactivate() {
   }
 
   if (chatService) {
-    await Promise.all([chatService.flush(), chatService.dispose()])
+    try {
+      await chatService.flush()
+    } finally {
+      chatService.dispose()
+    }
   }
 
   // TODO: 关闭打开的连接

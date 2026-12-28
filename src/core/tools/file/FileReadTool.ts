@@ -67,7 +67,7 @@ export class FileReadTool extends Tool {
   /**
    * 工具描述
    */
-  readonly description = '读取指定路径的文件内容。用于查看文件、理解代码结构、分析问题等。'
+  readonly description = '读取工作区里的文本或直接查看 PNG、JPEG、GIF、WebP 图片（含已有截图）。图片按视觉内容返回，无需转成文本。'
 
   /**
    * 构造函数

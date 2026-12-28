@@ -35,8 +35,7 @@ import { SkillManager } from '../skill/SkillManager'
 import { MemoryManager } from '../memory/MemoryManager'
 import { LLMMemoryExtractor } from '../memory/LLMMemoryExtractor'
 import { QueryCancelledError, QueryEngine } from '../../core/engine/QueryEngine'
-import { BrowserManager } from '../../core/tools/browser/BrowserManager'
-import { resizeScreenshot, ScreenshotStorage } from '../../core/tools/browser/ScreenshotStorage'
+import { resizeScreenshot, ScreenshotStorage } from '../persistence/ScreenshotStorage'
 import { getToolResultArchiveDirectory } from '../../core/tools/execution/toolResultContext'
 import {
   DEFAULT_MAX_EXECUTION_SEGMENTS,
@@ -99,7 +98,6 @@ const DEFAULT_MODEL = 'claude-3-5-sonnet-20241022'
 const DEFAULT_EFFORT_LEVEL: 'low' | 'medium' | 'high' | 'max' = 'medium'
 
 export class ChatService {
-  private readonly browserManager = new BrowserManager()
   private transcriptDeltaBuffers = new Map<string, string>()
   private transcriptDeltaFlushAt = new Map<string, number>()
   private activeThinkingBlockIds = new Map<string, string>()
@@ -243,9 +241,8 @@ export class ChatService {
     await this.persistence.flush()
   }
 
-  async dispose(): Promise<void> {
+  dispose(): void {
     this.persistence.dispose()
-    await this.browserManager.dispose()
   }
 
   private saveSessions(immediate = false): void {
@@ -508,9 +505,7 @@ export class ChatService {
     // 删除操作同样会使并发中的历史会话加载失效。
     this.sessionSwitchGeneration++
     const session = this.getSession(sessionId)
-    const engine = this.sessionRuntimes.get(sessionId)?.engine
     await this.stopGeneration(sessionId)
-    await engine?.releaseBrowserTask()
 
     this.sessions = this.sessions.filter(session => session.id !== sessionId)
     this.sessionRuntimes.delete(sessionId)
@@ -1780,8 +1775,6 @@ export class ChatService {
       sessionId: session.id,
       cwd: session.workDir,
       toolResultStorageRoot: this.context.globalStorageUri.fsPath,
-      browserManager: this.browserManager,
-      frontendVerificationMode: config.get<'auto' | 'always' | 'off'>('frontendVerification.mode', 'auto'),
       provider,
       model: this.getCurrentModel(),
       effortLevel: this.effortLevel,

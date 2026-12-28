@@ -5,7 +5,6 @@ import type { ToolOutcome } from '../../../types'
 import { BashTool, type BashExecutionContext } from './BashTool'
 import { performanceLog, performanceSnapshot } from '../../../utils/performanceLogger'
 import { prepareToolResultForContext } from './toolResultContext'
-import { browserInputForDisplay } from '../browser/BrowserInput'
 import { trackWorkspaceFileChanges } from '../file/workspaceFileChanges'
 
 const workspaceWritingTools = new Set([
@@ -90,7 +89,7 @@ export class ToolExecutor {
       type: 'tool_use_complete',
       toolName: name,
       toolUseId: id,
-      input: name === 'browser_verify' ? browserInputForDisplay(executionInput) : executionInput,
+      input: executionInput,
     })
 
     try {
@@ -100,7 +99,8 @@ export class ToolExecutor {
           resolve({ success: false, content: '工具执行已取消', error: '工具执行已取消' })
         )
       })
-      const toolResult = name === 'browser_verify' ? await execution : await Promise.race([execution, cancelled])
+      // 取消预览时先等子进程和临时目录清理完，避免删除会话后又写入截图。
+      const toolResult = name === 'visual_preview' ? await execution : await Promise.race([execution, cancelled])
       const outcome: ToolOutcome = toolResult.success
         ? 'success'
         : toolResult.outcome || classifyToolOutcome(name, toolResult.error || toolResult.content, toolResult.metadata)
@@ -118,9 +118,9 @@ export class ToolExecutor {
         const content = `工具已经执行，但完整结果归档失败：${error instanceof Error ? error.message : String(error)}。` +
           '原始输出已保留在会话的工具展示中。请先修复存储问题，不要重复执行可能有副作用的原工具。'
         this.callbacks.emitEvent({ type: 'tool_result', toolUseId: id,
-          content: `${webviewContent}\n\n${content}`, isError: true, outcome: 'error', screenshots: toolResult.screenshots })
+          content: `${webviewContent}\n\n${content}`, isError: true, outcome: 'error' })
         this.callbacks.notifyTaskListChange(name)
-        return { toolCallId: id, toolName: name, content, isError: true, outcome: 'error', screenshots: toolResult.screenshots }
+        return { toolCallId: id, toolName: name, content, isError: true, outcome: 'error' }
       }
       const llmContent = prepared.content
       // 若结果含图片，构造 vision block：文本占位 + image block，让模型真正"看见"图片
@@ -132,8 +132,8 @@ export class ToolExecutor {
         toolCallId: id,
         toolName: name,
         content: llmContent,
-        contentBlocks,
         screenshots: toolResult.screenshots,
+        contentBlocks,
         isError: !toolResult.success,
         outcome,
       }
@@ -276,11 +276,6 @@ export class ToolExecutor {
       if (metadata.image !== undefined) {
         metadata = { ...metadata }
         delete metadata.image
-      }
-      if (toolResult.screenshots && metadata.verification) {
-        const verification = { ...metadata.verification }
-        delete verification.screenshots
-        metadata = { ...metadata, verification }
       }
       // 回灌 LLM 时额外剔除 _webviewOnly（仅供前端展示的大体积数据，如图片 base64）
       if (!options?.forWebview && metadata._webviewOnly !== undefined) {

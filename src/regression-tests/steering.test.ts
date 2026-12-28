@@ -89,48 +89,110 @@ test('delivers literal output without aborting or inferring tool use from its wo
   }
 })
 
-test('lets the model choose whether browser evidence is needed during completion review', async () => {
-  for (const [mode, request] of [
-    ['auto', '迁移客户 POP 素材页面，核对旧版功能'],
-    ['auto', '把标题字号改成 16px'],
-    ['off', '迁移客户 POP 素材页面'],
-    [undefined, '迁移客户 POP 素材页面'],
-  ] as const) {
+test('completion review does not restart browser work for a UI change', async () => {
+  let requests = 0
+  let completed = false
+  const { engine } = fixture(async (messages: Message[]) => {
+    requests++
+    if (requests === 1) {
+      return { content: '', toolCalls: [{ id: 'finish', name: 'task_update', input: {} }] }
+    }
+    const review = messages.find(message => message.content.startsWith('[内部完成复核]'))
+    assert.ok(review)
+    assert.equal(messages.some(message => message.toolName === 'browser_verify'), false)
+    assert.doesNotMatch(review.content, /browser_verify|浏览器验收|独立预览/)
+    return { content: '完成复核' }
+  })
+  engine.config.taskManager = {
+    listTasks: () => completed ? [{ id: 'migration', status: 'completed' }] : [],
+    getRequirementsForTask: () => [],
+  }
+  engine.executeToolCalls = async () => {
+    completed = true
+    return { noProgress: false, results: [{ toolCallId: 'finish', toolName: 'task_update', content: 'ok', isError: false }] }
+  }
+  assert.equal((await engine.query('调整商品卡片的悬停边框与筛选样式')).content, '完成复核')
+  assert.equal(requests, 2)
+})
+
+test('a visual preview closes with one image-only summary and cannot start a shell retry', async () => {
+  for (const failed of [false, true]) {
+    let calls = 0
+    let batches = 0
+    const { engine } = fixture(async (messages: Message[], _stream, tools) => {
+      calls++
+      if (calls === 1) {
+        assert.ok(tools.some((tool: any) => tool.name === 'visual_preview'))
+        return { content: '', toolCalls: [{ id: 'shot', name: 'visual_preview', input: {} }] }
+      }
+      assert.deepEqual(tools, [])
+      const result = messages.find(m => m.toolCallId === 'shot')
+      assert.equal(Boolean(result?.contentBlocks?.some(block => block.type === 'image')), !failed)
+      return { content: '总结', toolCalls: [{ id: 'retry', name: 'bash', input: {} }] }
+    })
+    engine.tools = ['visual_preview', 'bash'].map(name => ({ name, getDefinition: () => ({ name }) }))
+    engine.executeToolCalls = async () => {
+      batches++
+      return { noProgress: false, results: [{
+        toolCallId: 'shot', toolName: 'visual_preview', content: failed ? 'timeout' : 'ok',
+        isError: failed, contentBlocks: failed ? undefined : [{ type: 'image' }],
+      }] }
+    }
+    assert.equal((await engine.query('查看悬浮提示的实际效果')).content, '总结')
+    assert.equal(batches, 1)
+    assert.equal(calls, 2)
+    assert.equal(engine.config.messages.find((m: Message) => m.toolCallId === 'shot').contentBlocks, undefined)
+  }
+})
+
+test('disabled and mixed preview calls cannot launch a worker or keep an empty batch alive', async () => {
+  const { engine } = fixture(async () => ({}))
+  const preview = { id: 'p', name: 'visual_preview', input: {} }
+  const normal = { id: 'f', name: 'read_file', input: { path: 'test' } }
+  const rejected = await engine.executeToolCalls([preview, preview])
+  assert.equal(rejected.noProgress, true)
+  assert.equal(rejected.errorSignature, 'visual_preview:unavailable')
+  engine.toolOrchestrator.runTools = async (calls: unknown[]) => {
+    assert.deepEqual(calls, [normal])
+    return { results: [{ toolCallId: normal.id, isError: false }], noProgress: false }
+  }
+  const mixed = await engine.executeToolCalls([preview, normal])
+  assert.deepEqual(mixed.results.map((r: any) => r.isError), [true, false])
+})
+
+test('preview fallback drops the image and script, keeps permissions and history intact', async () => {
+  for (const textOnly of [true, false]) {
     let requests = 0
-    let completed = false
-    const { engine } = fixture(async (messages: Message[]) => {
+    const input = { label: '按钮', script: "return page.locator('button')" }
+    const { engine } = fixture(async (messages: Message[], _stream, tools) => {
       requests++
       if (requests === 1) {
-        return { content: '', toolCalls: [{ id: 'finish', name: 'task_update', input: {} }] }
+        return { content: '', toolCalls: [{ id: 'p', name: 'visual_preview', input }] }
       }
-      const review = messages.find(message => message.content.startsWith('[内部完成复核]'))
-      assert.ok(review)
-      assert.equal(messages.some(message => message.toolName === 'browser_verify'), false)
-      if (mode === 'auto') {
-        assert.match(review.content, /判断是否有关键页面状态缺少证据/)
-        assert.match(review.content, /可以先调用 browser_verify/)
-      } else if (mode === 'off') {
-        assert.match(review.content, /只在用户本轮明确要求/)
-        assert.doesNotMatch(review.content, /判断是否有关键页面状态缺少证据/)
-      } else {
-        assert.doesNotMatch(review.content, /browser_verify|浏览器验收/)
+      assert.deepEqual(tools, [])
+      assert.ok(!JSON.stringify(messages).includes(input.script))
+      const result = messages.find(m => m.toolCallId === 'p')
+      if (!textOnly && requests === 2) {
+        assert.equal(result?.contentBlocks?.[0].type, 'image')
+        throw new Error('image not supported')
       }
-      return { content: '完成复核' }
+      assert.equal(result?.contentBlocks, undefined)
+      assert.match(result?.content ?? '', /本次模型请求未附图/)
+      return { content: '仅展示图片' }
     })
-    if (mode) {
-      engine.tools = [{ name: 'browser_verify', getDefinition: () => ({ name: 'browser_verify' }) }]
-      engine.config.frontendVerificationMode = mode
+    engine.config.provider.modelCapabilities = { test: textOnly ? ['text_only'] : [] }
+    engine.tools = [{ name: 'visual_preview', getDefinition: () => ({ name: 'visual_preview' }) }]
+    engine.buildRequestMessages = () => engine.prepareRequestMessages(engine.config.messages, [])
+    engine.toolOrchestrator.runTools = async (calls: any[]) => {
+      assert.deepEqual(calls[0].input, input)
+      return { noProgress: false, results: [{
+        toolCallId: 'p', toolName: 'visual_preview', content: 'ok',
+        isError: false, contentBlocks: [{ type: 'image' }],
+      }] }
     }
-    engine.config.taskManager = {
-      listTasks: () => completed ? [{ id: 'migration', status: 'completed' }] : [],
-      getRequirementsForTask: () => [],
-    }
-    engine.executeToolCalls = async () => {
-      completed = true
-      return { noProgress: false, results: [{ toolCallId: 'finish', toolName: 'task_update', content: 'ok', isError: false }] }
-    }
-    assert.equal((await engine.query(request)).content, '完成复核')
-    assert.equal(requests, 2)
+    assert.equal((await engine.query('查看效果')).content, '仅展示图片')
+    assert.equal(requests, textOnly ? 2 : 3)
+    assert.ok(JSON.stringify(engine.config.messages).includes(input.script))
   }
 })
 
